@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from packetbender import __version__
 from packetbender.core import rtp_tools
 from packetbender.core.calls import analyse
 from packetbender.core.edits import apply_changes, diff_records, would_change
@@ -51,10 +52,12 @@ from packetbender.gui.apply_bar import (
 )
 from packetbender.gui.call_view import CallView
 from packetbender.gui.filter_bar import FilterBar
+from packetbender.gui.info_pages import FeaturesPage, VersionsPage
+from packetbender.gui.navigation import Navigation
 from packetbender.gui.packet_editor import PacketEditor
 from packetbender.gui.packet_table import COLUMN_DEFS, PacketTable
 from packetbender.gui.stream_view import StreamView
-from packetbender.gui.widgets import Choice, label, picture, set_state
+from packetbender.gui.widgets import label, picture, set_state
 
 APP_NAME = "PacketBender"
 BASE_TITLE = "PacketBender — Packet Editor"
@@ -66,7 +69,7 @@ MAX_RECENT = 6
 MAX_CHIPS = 6
 PREVIEW_DELAY_MS = 150
 PACKETS, CALLS, STREAMS = "packets", "calls", "streams"
-
+FEATURES, VERSIONS = "features", "versions"
 
 # How long checking a filter may take while it's still being typed.
 QUICK_CHECK_S = 0.15
@@ -148,12 +151,26 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._build_top_bar())
+        self.navigation = Navigation(
+            ((PACKETS, "Packets", "packets"), (CALLS, "Calls", "calls"),
+             (STREAMS, "RTP streams", "streams")),
+            ((FEATURES, "Features", "features"), (VERSIONS, "Versions", "versions")),
+            __version__,
+        )
+        self.navigation.changed.connect(self._show_view)
         self.pages = QStackedWidget()
         self.welcome_page = self._build_welcome()
         self.capture_page = self._build_capture_page()
         self.pages.addWidget(self.welcome_page)
         self.pages.addWidget(self.capture_page)
-        layout.addWidget(self.pages, 1)
+        self.features_page, self.versions_page = FeaturesPage(), VersionsPage()
+        self.pages.addWidget(self.features_page)
+        self.pages.addWidget(self.versions_page)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        body.addWidget(self.navigation)
+        body.addWidget(self.pages, 1)
+        layout.addLayout(body, 1)
         self.setCentralWidget(root)
 
         self.status = self.statusBar()
@@ -165,6 +182,10 @@ class MainWindow(QMainWindow):
             ("Ctrl+F", self._focus_filter),
             ("Ctrl+Return", self._apply_pending),
             ("Ctrl+Enter", self._apply_pending),
+            ("Ctrl+1", lambda: self._go_to_view(PACKETS)),
+            ("Ctrl+2", lambda: self._go_to_view(CALLS)),
+            ("Ctrl+3", lambda: self._go_to_view(STREAMS)),
+            ("F1", lambda: self._go_to_view(FEATURES)),
         ):
             QShortcut(QKeySequence(keys), self, slot)
 
@@ -280,14 +301,6 @@ class MainWindow(QMainWindow):
         list_layout.setContentsMargins(1, 12, 1, 6)
         list_layout.setSpacing(9)
 
-        view_row = QHBoxLayout()
-        view_row.setContentsMargins(14, 0, 14, 0)
-        self.view_choice = Choice(((PACKETS, "Packets"), (CALLS, "Calls"),
-                                   (STREAMS, "RTP streams")))
-        self.view_choice.changed.connect(self._show_view)
-        view_row.addWidget(self.view_choice)
-        view_row.addStretch()
-        list_layout.addLayout(view_row)
         self.view_stack = QStackedWidget()
         list_layout.addWidget(self.view_stack, 1)
         packets_page = QWidget()
@@ -386,6 +399,8 @@ class MainWindow(QMainWindow):
                 name = "sun" if theme.current().name == "dark" else "moon"
             button.defaultAction().setIcon(theme.icon(name))
         self.filter_bar.refresh_theme()
+        self.navigation.refresh_theme()
+        self.features_page.refresh_theme()
 
     # ------------------------------------------------------------------
     # Opening
@@ -426,9 +441,9 @@ class MainWindow(QMainWindow):
         self.packet_table.set_records(self.model.records, reset=True)
         self._latest_analysis = self._captured_analysis = self._analyse(self.model.captured)
         self._header_names = set().union(*map(sip_header_names, self.model.records))
-        self.view_choice.set_value(PACKETS)
+        self.navigation.set_value(PACKETS)
         self._run_filter()
-        self.pages.setCurrentWidget(self.capture_page)
+        self._show_view()
         self._remember_recent(path)
         self._refresh_state()
         self.packet_table.setFocus()
@@ -871,15 +886,25 @@ class MainWindow(QMainWindow):
         return self._latest_analysis
 
     def _show_view_counts(self) -> None:
-        for name, title, found in (
-            (CALLS, "Calls", self._latest_analysis.calls),
-            (STREAMS, "RTP streams", self._latest_analysis.streams),
-        ):
-            self.view_choice.buttons[name].setText(f"{title}  {len(found):,}")
+        found = self._latest_analysis
+        for name, count in ((CALLS, len(found.calls)), (STREAMS, len(found.streams))):
+            self.navigation.buttons[name].set_count(count)
+            self.navigation.buttons[name].setEnabled(self.model.path is not None)
+
+    def _go_to_view(self, name: str) -> None:
+        if self.navigation.buttons[name].isEnabled():
+            self.navigation.set_value(name)
 
     def _show_view(self) -> None:
-        names = (PACKETS, CALLS, STREAMS)
-        self.view_stack.setCurrentIndex(names.index(self.view_choice.value()))
+        name = self.navigation.value()
+        about = {FEATURES: self.features_page, VERSIONS: self.versions_page}
+        if name in about:
+            self.pages.setCurrentWidget(about[name])
+            return
+        self.pages.setCurrentWidget(
+            self.welcome_page if self.model.path is None else self.capture_page
+        )
+        self.view_stack.setCurrentIndex((PACKETS, CALLS, STREAMS).index(name))
         self._refresh_views()
 
     def _refresh_views(self) -> None:
@@ -901,16 +926,16 @@ class MainWindow(QMainWindow):
             self.packet_table.highlight([position])
 
     def _open_stream(self, position: int) -> None:
-        self.view_choice.set_value(STREAMS)
+        self.navigation.set_value(STREAMS)
         self.stream_view.show_stream_of(position)
 
     def _open_call(self, position: int) -> None:
-        self.view_choice.set_value(CALLS)
+        self.navigation.set_value(CALLS)
         self.call_view.show_call_of(self.model.records[position].index)
         self.call_view.set_current(position)
 
     def _show_in_list(self, text: str) -> None:
-        self.view_choice.set_value(PACKETS)
+        self.navigation.set_value(PACKETS)
         self._filter_by(text)
 
     def _filter_streams(self, streams: list) -> None:
@@ -962,6 +987,7 @@ class MainWindow(QMainWindow):
             self.editor.hide()
 
     def _focus_filter(self) -> None:
+        self.navigation.set_value(PACKETS)
         self.filter_edit.setFocus()
         self.filter_edit.selectAll()
 

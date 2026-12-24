@@ -26,18 +26,18 @@ def _states(window):
 
 
 def _calls(window):
-    window.view_choice.set_value("calls")
+    window.navigation.set_value("calls")
     return window.call_view
 
 
 def _streams(window):
-    window.view_choice.set_value("streams")
+    window.navigation.set_value("streams")
     return window.stream_view
 
 
 def test_clicking_a_message_opens_it(window):
     view = _calls(window)
-    assert window.view_choice.buttons["calls"].text() == "Calls  1"
+    assert window.navigation.buttons["calls"].count == 1
     canvas = view.now.canvas
     assert [r.kind for r in canvas.rungs].count("RTP") == 1
     QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, canvas.row_top(1) + 20))
@@ -130,7 +130,7 @@ def test_an_edit_in_progress_is_kept_when_editing_its_stream(window):
 
 def test_showing_calls_and_streams_in_the_list(window):
     _calls(window).filter_btn.click()
-    assert window.view_choice.value() == "packets"
+    assert window.navigation.value() == "packets"
     assert window.packet_table.shown_positions() == [0, 1, 2, 23, 24]
     _streams(window).filter_btn.click()
     assert window.packet_table.shown_positions() == list(range(3, 23))
@@ -207,7 +207,7 @@ def test_comparing_several_streams(several):
     # The choice survives an edit elsewhere.
     several.packet_table.highlight([0])
     several._duplicate_selected()
-    several.view_choice.set_value("streams")
+    several.navigation.set_value("streams")
     assert view.table.chosen() == [0, 1, 3]
     view.table.choose([1])
     assert view.tabs.isTabEnabled(2) and view.packets.isColumnHidden(1)

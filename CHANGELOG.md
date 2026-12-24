@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Planned
+- Syntax highlighting for the raw SIP body/header editor.
+- Dissection of RTP CSRC lists and header extensions (currently passed through as opaque payload).
+
+## [0.6.0] - 2026-12-24
+
 ### Added
+- A navigation bar at the side for Packets, Calls and RTP streams, replacing the buttons above the list. It also has a Features page, a Versions page and the version number.
 - **Calls view**: every call in the capture with its status and length, drawn as a ladder diagram of its messages and RTP streams. Click a message to edit it.
 - **RTP streams view**: codec, loss, jitter and other figures for each stream, a timeline, and its packets.
 - **Before and after**: calls and streams are compared with how they were captured. Changed, added and deleted messages are marked, with a summary of what changed and in how many packets. Calls can be shown side by side.
@@ -64,10 +71,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 - The separate Bulk Edit dialog, replaced by applying from the packet editor.
-
-### Planned
-- Syntax highlighting for the raw SIP body/header editor.
-- Dissection of RTP CSRC lists and header extensions (currently passed through as opaque payload).
 
 ## [0.5.0] - 2026-08-04
 

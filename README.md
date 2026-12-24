@@ -6,7 +6,8 @@
 >
 > **Contributions welcome** — bug reports, feature requests, and pull
 > requests are all encouraged. If you find a case this tool handles wrong,
-> please open an issue (ideally with a capture or steps to reproduce).
+> please open an issue with steps to reproduce it. **Issues are public:** don't
+> attach real captures, which contain addresses, phone numbers and audio.
 
 A small desktop GUI, built on [Scapy](https://scapy.net/) and PyQt6, for
 viewing and editing packets inside PCAP files — without hand-editing bytes
@@ -45,9 +46,13 @@ value.
   if you like. Changed, added and deleted messages are marked, with a summary of
   what changed. Click a message to edit it.
 - **RTP streams view**: loss, jitter, codec and a timeline for each stream,
-  before and after your edits. **Edit stream** changes the whole stream at once:
+  before and after your edits. Tick several streams, or use Shift+click and
+  Ctrl+click, to compare them. **Edit stream** changes the whole stream at once:
   SSRC, payload type, numbering, addresses, or the audio itself (silence or a WAV
-  file for PCMU and PCMA, or another stream's audio with the same codec).
+  file for PCMU and PCMA, or another stream's audio with the same codec). The SDP in the call's SIP
+  messages can be updated to match.
+- **Large captures**: 300,000 packets open in seconds, and files with millions
+  open too, at roughly 1 to 1.5 GB of memory per million packets.
 - **TCP** sequence numbers are kept right when an edit changes a packet's
   length, and SIP messages that span packets are edited as one.
 - **pcapng** files keep their interfaces, comments and name tables.
@@ -67,6 +72,8 @@ value.
 - Invalid values are caught as you type, before they reach a packet.
 - Packets you don't edit are saved back byte for byte.
 - Light and dark themes.
+- The bar at the side switches between packets, calls and RTP streams. **Features**
+  lists what the app can do, and **Versions** what changed in each version.
 
 ## Status
 
@@ -80,7 +87,7 @@ is only needed on Windows if live capture is added later.
 Requires Python 3.10+.
 
 ```bash
-git clone https://github.com/<your-username>/packetbender.git
+git clone https://github.com/HarisBinKhalid/packetbender.git
 cd packetbender
 ```
 
@@ -143,6 +150,8 @@ matches nothing. A red filter isn't applied.
 | Ctrl+Enter | Apply the edit |
 | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | Undo / redo |
 | Enter / Delete | Edit / delete the selected packets |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Packets / calls / RTP streams |
+| F1 | List of features |
 
 ## Standalone executable (no Python/terminal needed to run)
 
@@ -206,12 +215,16 @@ packetbender/
     pcap_model.py             # PCAP load/save + checksum/length recalculation via Scapy
   gui/
     main_window.py            # Files, undo history, filtering; ties the parts together
+    navigation.py              # Bar at the side
+    info_pages.py               # Features and Versions pages
+    call_view.py, stream_view.py  # Calls, and RTP streams
     packet_table.py            # Packet list: model, sorting, filtering
     packet_editor.py            # Editor panel: Layers/SIP/Body/SDP/XML/RTP/Payload tabs
     filter_bar.py                # Filter bar with suggestions
     apply_bar.py                 # What changed, which packets get it, and how many
     theme.py                      # Colours, stylesheet, icons
     widgets.py                     # Small shared widgets
+  about.py                    # Text of the Features and Versions pages
   app.py                      # Application entry point
 tests/                        # Unit tests for the core (non-GUI) logic
 main.py                       # Convenience launcher (python main.py)

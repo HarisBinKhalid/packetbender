@@ -2,7 +2,7 @@
 
 This document exists so another AI agent (or a human) can pick up this project
 with zero prior context. Read this first, then the code — it's small enough
-to read in full (~2,500 lines across `packetbender/` + `tests/`).
+to read in full.
 
 ## What this is
 
@@ -10,20 +10,14 @@ A desktop GUI (PyQt6 + Scapy) for viewing and editing packets inside PCAP
 files, aimed at SIP/RTP telecom debugging but general enough to edit any
 packet's L2-L4 fields. Think "Wireshark, but you can actually edit and save."
 
-The user is testing this against **real production SIP/RTP call captures**
-(mainly one 2333-packet AMR voice call, kept outside the repo; ask the user for
-its location, and never commit captures or their filenames, which can contain
-phone numbers). When adding features or fixing bugs,
-prefer verifying against a real capture like this over synthetic test
-packets alone — several real bugs (see "Bugs found and fixed" below) only
-showed up against real captured data, not hand-built Scapy packets.
+**This repository is public.** Never commit captures, or put their filenames,
+addresses, phone numbers or Call-IDs in code, tests, docs or commit messages.
+Real captures are the best way to check a change, as several bugs only showed up
+in them, but they stay outside the repository. Tests build their own packets.
 
 ## Current state
 
-Version 0.5.0, actively iterating based on
-direct user testing/feedback (not a spec handed down up front — the whole
-history is "try it, report what's broken or missing, fix it"). Published
-on GitHub (see "Repository and CI" below).
+Version 0.6.0. Published on GitHub (see "Repository and CI" below).
 
 Read `CHANGELOG.md` top to bottom for the full feature/fix history — it's
 kept genuinely up to date, not an afterthought. `README.md` covers user-facing
@@ -85,7 +79,9 @@ packetbender/
     apply_bar.py                 # Pending changes, scope and match options, Apply
     call_view.py, ladder.py       # Calls view and its diagram
     stream_view.py, stream_editor.py  # RTP streams view and its edit form
+    navigation.py, info_pages.py  # Bar at the side; Features and Versions pages
     theme.py, widgets.py          # Stylesheet/icons; shared widgets
+  about.py                     # Text of the Features and Versions pages
   app.py                       # QApplication entry point
 tests/                          # Mirrors core/ + a few GUI-level test files
 main.py                          # `python main.py` launcher (no install needed)
@@ -194,7 +190,7 @@ the original block, so a feature that edits times must change `_packet_block()`.
 
 ## Bugs found and fixed (read before touching related code)
 
-These were real, user-reported bugs against the actual capture file, not
+These were real, user-reported bugs, not
 hypotheticals — worth understanding before changing nearby code, since the
 underlying traps are non-obvious and easy to reintroduce.
 
@@ -264,12 +260,10 @@ underlying traps are non-obvious and easy to reintroduce.
   request). The Apply button always shows how many packets will change.
 - **Addresses are validated before Scapy sees them.** Scapy treats an invalid
   one as a hostname and blocks on a DNS lookup.
-- **CHANGELOG versioning became loose partway through**: early commits bump
-  `__version__`/`pyproject.toml` per feature (0.1.0 → 0.4.0), but several
-  recent fix/feature commits were folded into an ongoing "Unreleased"
-  section without a version bump. This was a deliberate choice to match
-  established pattern rather than bump on every single commit — continue
-  accumulating under Unreleased unless the user asks for a release cut.
+- **Versions**: changes collect under "Unreleased" in `CHANGELOG.md` until a
+  release. A release updates `CHANGELOG.md`, `about.py`, `__version__` and
+  `pyproject.toml` together; `tests/test_about.py` checks that they agree. New
+  features also belong in `FEATURES` in `about.py`, which users see in the app.
 
 ## Testing conventions
 
@@ -283,8 +277,8 @@ underlying traps are non-obvious and easy to reintroduce.
 - Run everything: `.venv/bin/python -m pytest -q`, or on Windows
   `.venv\Scripts\python -m pytest -q` (venv already has
   scapy/PyQt6/pytest installed — don't recreate it unless it's missing).
-- **When fixing a reported bug, reproduce it first against the real
-  capture file** (or a synthetic packet crafted to match the exact failure
+- **When fixing a reported bug, reproduce it first against a real
+  capture** (or a synthetic packet crafted to match the exact failure
   mode) before touching code, and add a regression test that fails without
   the fix and passes with it — every bug fix in this project's history
   followed that pattern (see commit messages for `git log`).
@@ -310,15 +304,9 @@ CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
 there, so `import packetbender` only resolves when the repo root is on
 `sys.path`.
 
-## Standing user preferences observed this session
+## Working agreements
 
-- Wants direct, working code over discussion — task requests have been
-  terse ("add support for X", "fix Y") and the expected response is
-  implementation + verification, not a design proposal to review first.
-- Wants bugs *reproduced against real data* before being called fixed, not
-  just "should work" reasoning from reading the code.
+- Working code over long proposals, one commit per logical change.
+- Reproduce a bug before fixing it, and check the fix the same way.
 - Every change must support both Linux and Windows (see the section above).
-- Comfortable with git commits happening per logical change without asking
-  each time (this session made ~15 commits, one per feature/fix, all with
-  descriptive bodies) — but has not given standing approval for
-  `git push`. Ask before pushing.
+- Ask the maintainer before pushing.

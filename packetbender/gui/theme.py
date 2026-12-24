@@ -136,6 +136,19 @@ def _stylesheet(t: Theme) -> str:
     #card[dropping="true"] {{ border: 2px dashed {t.accent}; }}
     #applyBar {{ background: {t.window}; border: 1px solid {t.border}; border-radius: 10px; }}
     #applyBar[pending="true"] {{ border-color: {t.edited}; }}
+    #navigation {{ background: {t.surface}; border-right: 1px solid {t.border}; }}
+    QToolButton#nav {{
+        color: {t.muted}; font-size: 11px; border-radius: 9px; padding: 6px 2px 5px 2px;
+    }}
+    QToolButton#nav:hover {{ color: {t.text}; border-color: transparent; }}
+    QToolButton#nav:focus {{ border-color: {t.accent}; background: transparent; }}
+    QToolButton#nav:checked {{ background: {t.selection}; color: {t.text}; }}
+    QToolButton#nav:disabled {{ color: {t.border}; }}
+    #strong {{ font-weight: 600; }}
+    #current {{
+        color: {t.success}; border: 1px solid {t.success}; border-radius: 8px;
+        padding: 1px 8px; font-size: 11px; font-weight: 700;
+    }}
     #title {{ font-size: 15px; font-weight: 700; }}
     #hero {{ font-size: 24px; font-weight: 700; }}
     #muted {{ color: {t.muted}; }}
@@ -296,6 +309,14 @@ _ICONS = {
             '<path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
     "revert": '<path d="M4 4v6h6M4.5 10A8 8 0 1 1 4 13"/>',
     "lock": '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    "packets": '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    "calls": '<path d="M21 16.5v3a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 2.5 5.2 2 2 0 0 1 4.5 3h3a1.5 '
+             '1.5 0 0 1 1.5 1.3l.6 3a1.5 1.5 0 0 1-.4 1.4L8 10a13.5 13.5 0 0 0 6 6l1.3-1.200a1.5 '
+             '1.5 0 0 1 1.4-.4l3 .6a1.5 1.5 0 0 1 1.3 1.500z"/>',
+    "streams": '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/>',
+    "features": '<path d="M9.5 18h5M10.5 21h3M12 3a6 6 0 0 0-3.5 10.900c.6.5 1 1.2 1 '
+                '2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0 0 12 3z"/>',
+    "versions": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
     "filter": '<path d="M3 5h18l-7 8.5V20l-4-2v-4.5z"/>',
 }
 
