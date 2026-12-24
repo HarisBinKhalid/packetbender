@@ -7,7 +7,6 @@ from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QRectF, Qt, pyqtSigna
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QHBoxLayout,
     QHeaderView,
     QPushButton,
@@ -23,27 +22,31 @@ from packetbender.core.calls import Analysis, RtpStream, pair_streams, stream_ch
 from packetbender.gui import theme
 from packetbender.gui.call_view import clock
 from packetbender.gui.stream_editor import StreamEditor
-from packetbender.gui.widgets import ChangeList, ListTable, label
+from packetbender.gui.widgets import ChangeList, CheckBox, ListTable, label
+
+COMPARE, PACKETS, EDIT = range(3)  # tabs
+MAX_COMPARED = 8  # streams shown next to each other
 
 COLUMNS = (
-    ("Packet", "", 80), ("Time", "time", 90), ("Sequence", "sequence", 130),
+    ("Packet", "", 80), ("From", "", 160), ("Time", "time", 90), ("Sequence", "sequence", 130),
     ("Timestamp", "timestamp", 200), ("Type", "payload_type", 90), ("Marker", "marker", 74),
     ("Audio bytes", "size", 110), ("", "", 90),
 )
 
 
 class Timeline(QWidget):
-    """Both versions of a stream over time: where packets are, and where
-    they're missing or edited."""
+    """Streams over time: where packets are, and where they're missing or
+    edited."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(92)
         self._strips: list[tuple[str, RtpStream | None, set[int]]] = []
 
-    def show_streams(self, was, now, edited: set[int]) -> None:
-        """``edited`` holds places in ``now.packets``."""
-        self._strips = [("As captured", was, set()), ("Now", now, edited)]
+    def show_streams(self, strips: list[tuple]) -> None:
+        """``strips`` holds (name, stream or None, edited places in its
+        ``packets``)."""
+        self._strips = strips
+        self.setFixedHeight(24 + 34 * max(len(strips), 1))
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
@@ -54,7 +57,8 @@ class Timeline(QWidget):
             return
         start = min(s.start for s in streams)
         length = max(max(s.start + s.duration for s in streams) - start, 0.001)
-        left, width = 92, max(self.width() - 92 - 14, 1)
+        left = 16 + max(painter.fontMetrics().horizontalAdvance(s[0]) for s in self._strips)
+        width = max(self.width() - left - 14, 1)
         for row, (name, stream, edited) in enumerate(self._strips):
             top = 4 + row * 34
             painter.setPen(QColor(colors.muted))
@@ -81,7 +85,7 @@ class Timeline(QWidget):
                 painter.fillRect(QRectF(left + x, top, 2 if level == 2 else 1.4, 26),
                                  QColor(shades[level]))
         painter.setPen(QColor(colors.muted))
-        below = QRectF(left, 70, width, 20)
+        below = QRectF(left, 2 + 34 * len(self._strips), width, 20)
         painter.drawText(below, Qt.AlignmentFlag.AlignLeft, "0 s")
         painter.drawText(below, Qt.AlignmentFlag.AlignRight, clock(length))
         painter.drawText(below, Qt.AlignmentFlag.AlignHCenter, "amber: edited    red: missing")
@@ -92,7 +96,8 @@ class StreamPacketModel(QAbstractTableModel):
 
     def __init__(self, parent) -> None:
         super().__init__(parent)
-        self.rows: list[tuple] = []  # (before, after, edited), either may be None
+        # (before, after, edited, source); before or after may be None.
+        self.rows: list[tuple] = []
         self._start = 0.0
 
     def show_rows(self, rows: list[tuple], start: float) -> None:
@@ -112,7 +117,7 @@ class StreamPacketModel(QAbstractTableModel):
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        before, after, edited = self.rows[index.row()]
+        before, after, edited, source = self.rows[index.row()]
         packet, column = after or before, index.column()
         name = COLUMNS[column][1]
         changed = name and before and after and (
@@ -121,6 +126,8 @@ class StreamPacketModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if column == 0:
                 return f"{packet.position + 1:,}" if after else "—"
+            if column == 1:
+                return source
             if column == len(COLUMNS) - 1:
                 return "Removed" if after is None else "Added" if before is None else (
                     "Edited" if edited else "")
@@ -136,21 +143,21 @@ class StreamPacketModel(QAbstractTableModel):
                 return QColor(colors.success)
             if changed or (edited and column == len(COLUMNS) - 1):
                 return QColor(colors.edited)
-            if column < 2:
+            if column < 3:
                 return QColor(colors.muted)
         return None
 
 
 class StreamView(QWidget):
     packet_requested = pyqtSignal(int)
-    filter_requested = pyqtSignal(object)  # an RtpStream
+    filter_requested = pyqtSignal(list)  # RtpStreams
 
     def __init__(self) -> None:
         super().__init__()
         self._before = self._after = Analysis([], [], [])
         self._modified: set[int] = set()
         self._pairs: list[tuple] = []
-        self._key: int | None = None
+        self._keys: set[int] = set()  # of the chosen streams
         self._loading = False
 
         layout = QVBoxLayout(self)
@@ -158,7 +165,7 @@ class StreamView(QWidget):
         layout.setSpacing(8)
         self.table = ListTable(
             ("Source", "Destination", "SSRC", "Codec", "Packets", "Lost", "Jitter", "Length"),
-            (160, 160, 100, 110, 74, 74, 70, 70), "RTP streams",
+            (160, 160, 100, 110, 74, 74, 70, 70), "RTP streams", several=True,
         )
         self.table.itemSelectionChanged.connect(self._on_chosen)
         layout.addWidget(self.table)
@@ -188,8 +195,7 @@ class StreamView(QWidget):
         self.timeline = Timeline()
         layout.addWidget(self.timeline)
         self.facts = QTableWidget(0, 3)
-        self.facts.setAccessibleName("Stream before and after")
-        self.facts.setHorizontalHeaderLabels(("", "As captured", "Now"))
+        self.facts.setAccessibleName("Comparison")
         self.facts.verticalHeader().hide()
         self.facts.verticalHeader().setDefaultSectionSize(30)
         self.facts.setShowGrid(False)
@@ -206,7 +212,7 @@ class StreamView(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 8, 0, 0)
-        self.only_changed = QCheckBox("Only packets that changed")
+        self.only_changed = CheckBox("Only packets that changed")
         self.only_changed.toggled.connect(lambda _on: self._show_packets())
         layout.addWidget(self.only_changed)
         self.packets = QTableView()
@@ -234,12 +240,12 @@ class StreamView(QWidget):
     def show_analysis(self, before: Analysis, after: Analysis, modified: set[int]) -> None:
         self._before, self._after, self._modified = before, after, modified
         self._pairs = pair_streams(before.streams, after.streams)
-        rows, chosen = [], 0
+        rows, chosen = [], []
         for i, pair in enumerate(self._pairs):
             was, now = pair
             stream = now or was
-            if self._pair_key(pair) == self._key:
-                chosen = i
+            if self._pair_key(pair) in self._keys:
+                chosen.append(i)
             state = "added" if was is None else "removed" if now is None else (
                 "changed" if len(was.packets) != len(now.packets)
                 or any(p in modified for p in now.positions) else "")
@@ -250,7 +256,7 @@ class StreamView(QWidget):
                 clock(stream.duration),
             )))
         self._loading = True
-        self.table.show_rows(rows, chosen)
+        self.table.show_rows(rows, chosen or [0])
         self._loading = False
         self._show_stream()
 
@@ -264,43 +270,109 @@ class StreamView(QWidget):
                 self.table.selectRow(i)
                 return
 
-    def pair(self) -> tuple:
-        row = self.table.currentRow()
-        return self._pairs[row] if 0 <= row < len(self._pairs) else (None, None)
+    def pairs(self) -> list[tuple]:
+        """The chosen streams, each as (as captured, now)."""
+        return [self._pairs[row] for row in self.table.chosen()]
 
     def _on_chosen(self) -> None:
         if not self._loading:
             self._show_stream()
 
     def _show_stream(self) -> None:
-        was, now = pair = self.pair()
-        self.tabs.setEnabled(was is not None or now is not None)
-        self.filter_btn.setEnabled(now is not None)
-        self._key = self._pair_key(pair) if was or now else None
-        self.editor.show_stream(now, self._after)
+        pairs = self.pairs()
+        self._keys = {self._pair_key(pair) for pair in pairs}
+        self.tabs.setEnabled(bool(pairs))
+        self.filter_btn.setEnabled(any(now for _was, now in pairs))
+        single = len(pairs) == 1
+        self.tabs.setTabEnabled(EDIT, single)
+        self.tabs.setTabToolTip(EDIT, "" if single else "Choose one stream to edit it")
+        self.editor.show_stream(pairs[0][1] if single else None, self._after)
+        self.packets.setColumnHidden(1, single)
+        if len(pairs) > 1:
+            self._compare_streams(pairs)
+        else:
+            self._compare_versions(*(pairs[0] if pairs else (None, None)))
+        self._show_packets()
+
+    def _edited(self, stream: RtpStream | None) -> set[int]:
+        return {i for i, p in enumerate(stream.packets) if p.position in self._modified} if (
+            stream) else set()
+
+    def _compare_versions(self, was, now) -> None:
+        """One stream, before and after."""
         both = was is not None and now is not None
         self.changes.show_changes(
-            stream_changes(self._before, self._after, pair) if both else [],
-            "" if not (was or now) else "This stream is as it was captured." if both
+            stream_changes(self._before, self._after, (was, now)) if both else [],
+            "Choose a stream above. Tick several to compare them." if not (was or now)
+            else "This stream is as it was captured." if both
             else "This stream was removed." if now is None else "This stream was added.",
         )
-        edited = {i for i, p in enumerate(now.packets) if p.position in self._modified} if (
-            now) else set()
-        self.timeline.show_streams(was, now, edited)
-        rows = list(zip(self._facts(was), self._facts(now))) if was or now else []
+        strips = [("As captured", was, set()), ("Now", now, self._edited(now))]
+        self.timeline.show_streams(strips if was or now else [])
+        self._show_facts(
+            ("As captured", "Now"), (self._facts(was), self._facts(now)) if was or now else (),
+            lambda _title, values: ["", "edited" if values[0] != values[1] else ""],
+        )
+
+    def _compare_streams(self, pairs: list[tuple]) -> None:
+        """Several streams next to each other, as they are now."""
+        shown = pairs[:MAX_COMPARED]
+        note = f"Comparing {len(pairs)} streams as they are now."
+        if len(pairs) > len(shown):
+            note = f"Comparing the first {len(shown)} of the {len(pairs)} streams you chose."
+        self.changes.show_changes([], note)
+        streams = [now or was for was, now in shown]
+        names = [f"{s.src}:{s.sport}" for s in streams]
+        # Streams from the same port are told apart by SSRC.
+        names = [n if names.count(n) == 1 else f"{n}  0x{s.ssrc:08x}"
+                 for n, s in zip(names, streams)]
+        self.timeline.show_streams([
+            (name, stream, self._edited(now))
+            for name, stream, (_was, now) in zip(names, streams, shown)
+        ])
+
+        def edits(was, now) -> str:
+            if was is None or now is None:
+                return "Added" if was is None else "Removed"
+            changes = stream_changes(self._before, self._after, (was, now))
+            return ", ".join(dict.fromkeys(c.label for c in changes)) or "None"
+
+        columns = [[*self._facts(s), ("Edits", edits(*pair))] for s, pair in zip(streams, shown)]
+        quality = {
+            "Lost": [s.loss_percent for s in streams], "Jitter": [s.jitter for s in streams],
+            "Out of order": [s.out_of_order for s in streams],
+            "Repeated": [s.duplicates for s in streams],
+            "Longest gap": [s.longest_gap for s in streams],
+        }
+
+        def shades(title, _values):
+            numbers = quality.get(title, [0])
+            worst = max(numbers)
+            return ["danger" if worst and n == worst and min(numbers) < worst else ""
+                    for n in numbers] if title in quality else [""] * len(streams)
+        self._show_facts(names, columns, shades)
+
+    def _show_facts(self, names, columns, shades) -> None:
+        """``columns`` holds [(title, value), ...] for each of ``names``, and
+        ``shades(title, values)`` gives the colour to stress each value in."""
+        rows = list(zip(*columns))
+        self.facts.setColumnCount(1 + len(names))
+        self.facts.setHorizontalHeaderLabels(("", *names))
         self.facts.setRowCount(len(rows))
-        for r, ((title, a), (_title, b)) in enumerate(rows):
-            for c, text in enumerate((title, a, b)):
+        for r, row in enumerate(rows):
+            title, values = row[0][0], [value for _title, value in row]
+            for c, (text, shade) in enumerate(
+                zip((title, *values), ("muted", *shades(title, values)))
+            ):
                 item = QTableWidgetItem(text)
-                if c == 0:
-                    item.setForeground(theme.qcolor("muted"))
-                elif c == 2 and a != b:
-                    item.setForeground(theme.qcolor("edited"))
+                item.setToolTip(text)
+                if shade:
+                    item.setForeground(theme.qcolor(shade))
+                if shade and c:
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
                 self.facts.setItem(r, c, item)
-        self._show_packets()
 
     @staticmethod
     def _facts(stream: RtpStream | None) -> list[tuple[str, str]]:
@@ -322,16 +394,17 @@ class StreamView(QWidget):
         )))
 
     def _show_packets(self) -> None:
-        if self.tabs.currentIndex() != 1:
+        if self.tabs.currentIndex() != PACKETS:
             return
-        was, now = self.pair()
-        old = {p.index: p for p in was.packets} if was else {}
-        rows, seen = [], set()
-        for packet in now.packets if now else ():
-            before = old.get(packet.index) if packet.index not in seen else None
-            seen.add(packet.index)
-            rows.append((before, packet, packet.position in self._modified))
-        rows += [(p, None, False) for i, p in old.items() if i not in seen]
+        rows = []
+        for was, now in self.pairs():
+            source = f"{(now or was).src}:{(now or was).sport}"
+            old, seen = {p.index: p for p in was.packets} if was else {}, set()
+            for packet in now.packets if now else ():
+                before = old.get(packet.index) if packet.index not in seen else None
+                seen.add(packet.index)
+                rows.append((before, packet, packet.position in self._modified, source))
+            rows += [(p, None, False, source) for i, p in old.items() if i not in seen]
         rows.sort(key=lambda r: (r[1] or r[0]).index)
         if self.only_changed.isChecked():
             rows = [r for r in rows if r[0] is None or r[1] is None or r[2]]
@@ -345,9 +418,7 @@ class StreamView(QWidget):
             self.packet_requested.emit(packet.position)
 
     def _filter(self) -> None:
-        now = self.pair()[1]
-        if now is not None:
-            self.filter_requested.emit(now)
+        self.filter_requested.emit([now for _was, now in self.pairs() if now is not None])
 
     def refresh_theme(self) -> None:
         self.changes.refresh_theme()

@@ -291,19 +291,23 @@ def _shows(record, view: _View) -> bool:
     )
 
 
-def message_positions(records: list, position: int) -> list[int]:
-    """Every packet that carries a piece of the message in this one."""
-    origin = records[position].tcp
-    if origin is None:
-        return [position]
-    group = [(p, r) for p, r in enumerate(records) if r.tcp is not None
-             and (r.tcp.connection, r.tcp.source) == (origin.connection, origin.source)]
-    _views, splits = _assemble([r for _p, r in group])
-    for split in splits:
-        members = {id(r) for r, _size in split.parts}
-        if id(records[position]) in members:
-            return [p for p, r in group if id(r) in members]
-    return [position]
+def message_positions(records: list, positions) -> list[int]:
+    """The given packets, and every other one that carries a piece of a
+    message in them."""
+    found = set(positions)
+    # Only these can be part of a message that spans packets.
+    split = [p for p in found if records[p].sip_rest or records[p].continues is not None]
+    if split:
+        groups = _directions(records, {records[p].tcp.connection for p in split})
+        for group in groups.values():
+            at = {id(r): p for p, r in group}
+            if found.isdisjoint(at.values()):
+                continue
+            for message in _assemble([r for _p, r in group])[1]:
+                members = {at[id(r)] for r, _size in message.parts}
+                if not found.isdisjoint(members):
+                    found |= members
+    return sorted(found)
 
 
 # ----------------------------------------------------------------------

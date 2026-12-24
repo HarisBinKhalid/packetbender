@@ -8,7 +8,6 @@ from dataclasses import replace
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -29,7 +28,7 @@ from packetbender.core.rtp_tools import (
     plan,
     read_wav,
 )
-from packetbender.gui.widgets import ComboBox, label, set_state
+from packetbender.gui.widgets import CheckBox, ComboBox, label, set_state
 
 KEEP, SILENCE, WAV = "keep", "silence", "wav"
 
@@ -73,13 +72,13 @@ class StreamEditor(QWidget):
         self.new_type = self._edit("New payload type")
         self.new_type.setMaximumWidth(80)
         self._add("Payload type", self.from_type, label("to", "muted"), self.new_type)
-        self.convert = QCheckBox()
+        self.convert = CheckBox()
         self.convert.toggled.connect(self._refresh)
         self._add("", self.convert)
 
         self._heading("NUMBERING")
         self.sequence = self._edit("First sequence number")
-        self.close_gaps = QCheckBox("Close gaps from missing packets")
+        self.close_gaps = CheckBox("Close gaps from missing packets")
         self.close_gaps.toggled.connect(self._refresh)
         self._add("Sequence starts at", self.sequence, self.close_gaps)
         self.timestamp = self._edit("First timestamp")
@@ -98,7 +97,7 @@ class StreamEditor(QWidget):
         self.audio = ComboBox()
         self.audio.setAccessibleName("Audio")
         self.audio.currentIndexChanged.connect(self._on_audio)
-        self.repeat = QCheckBox("Repeat to fill the stream")
+        self.repeat = CheckBox("Repeat to fill the stream")
         self.repeat.toggled.connect(self._refresh)
         self._add("Replace with", self.audio, self.repeat)
         self.audio_note = label(name="muted", wrap=True)

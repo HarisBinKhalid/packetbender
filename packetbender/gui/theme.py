@@ -234,6 +234,9 @@ def _stylesheet(t: Theme) -> str:
 
     QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
 
+    QCheckBox {{ spacing: 7px; }}
+    QCheckBox::indicator {{ width: 18px; height: 18px; }}
+
     QTabWidget::pane {{ border: none; }}
     QTabWidget::tab-bar {{ left: 0; }}
     QTabBar {{ background: transparent; }}
@@ -242,6 +245,7 @@ def _stylesheet(t: Theme) -> str:
         padding: 8px 14px; border: none; border-bottom: 2px solid transparent;
     }}
     QTabBar::tab:hover {{ color: {t.text}; }}
+    QTabBar::tab:disabled {{ color: {t.border}; }}
     QTabBar::tab:selected {{ color: {t.text}; border-bottom-color: {t.accent}; }}
 
     QSplitter::handle {{ background: transparent; }}

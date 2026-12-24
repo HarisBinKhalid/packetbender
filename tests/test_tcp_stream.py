@@ -168,7 +168,7 @@ def test_message_over_several_packets(tmp_path, cuts):
     assert [r.continues is not None for r in records] == [False, False, True, True, False, False]
     assert records[3].continues.call_id == "a"
     assert records[2].summary()["info"] == "Continues INVITE sip:bob@x SIP/2.0"
-    assert message_positions(records, 2) == [0, 2, 3]
+    assert message_positions(records, [2]) == [0, 2, 3]
     assert not any(r.is_modified() for r in records)
 
     for old, new in ((b"4000", b"40000"), (b"c=IN IP4 10.0.0.1\r\n", b""), (b"v=0", b"v=0" * 50)):

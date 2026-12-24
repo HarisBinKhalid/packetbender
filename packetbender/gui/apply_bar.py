@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -16,7 +15,7 @@ from PyQt6.QtWidgets import (
 
 from packetbender.core.edits import MATCH_ANY, MATCH_SAME, MATCH_TEXT, ApplyOptions, FieldChange
 from packetbender.gui import theme
-from packetbender.gui.widgets import ComboBox, label, set_state
+from packetbender.gui.widgets import CheckBox, ComboBox, label, set_state
 
 SCOPE_THIS = "this"
 SCOPE_CONVERSATION = "conversation"
@@ -69,7 +68,7 @@ class ApplyBar(QFrame):
         form.addWidget(self.match_label, 1, 0)
         form.addWidget(self.match_combo, 1, 1)
 
-        self.both_check = QCheckBox("Also change it on the other side (source ↔ destination)")
+        self.both_check = CheckBox("Also change it on the other side (source ↔ destination)")
         self.both_check.setToolTip(
             "Replies carry the same address or port on the opposite side, so this\n"
             "changes both directions of a conversation at once."

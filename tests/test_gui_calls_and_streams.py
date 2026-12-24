@@ -89,7 +89,7 @@ def test_editing_a_stream(window):
     assert "SSRC:  0x00000007 → 0x00000abc" in view.changes.text.text()
     assert editor.ssrc.text() == "0x00000abc"
     view.tabs.setCurrentIndex(1)
-    assert view.packet_model.index(0, 2).data() == "65530 → 100"
+    assert view.packet_model.index(0, 3).data() == "65530 → 100"
     window.grab()
     window.undo()
     assert not any(r.is_modified() for r in window.model.records)
@@ -145,3 +145,68 @@ def test_a_capture_without_calls(app, tmp_path):
         assert not view.filter_btn.isEnabled()
         window.grab()
     window._toggle_theme()
+
+
+def _click(table, row, column, modifier=Qt.KeyboardModifier.NoModifier):
+    where = table.visualRect(table.model().index(row, column)).center()
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifier, where)
+
+
+@pytest.fixture
+def several(app, tmp_path):
+    packets = call_packets()
+    for n in range(1, 4):
+        extra = [p.copy() for p in call_packets() if p.haslayer("UDP") and p["UDP"].dport != 5060
+                 and p["UDP"].sport != 5060]
+        for p in extra:
+            p["UDP"].sport += 100 * n
+        packets += extra[:-n]
+    path = str(tmp_path / "several.pcap")
+    wrpcap(path, packets)
+    w = MainWindow()
+    w.show()
+    w.open_file(path)
+    return w
+
+
+def test_choosing_several_streams(several):
+    view = _streams(several)
+    table = view.table
+    assert table.rowCount() == 4 and table.chosen() == [0]
+    _click(table, 2, 0)  # a checkbox adds its row
+    assert table.chosen() == [0, 2]
+    _click(table, 0, 0)  # and takes it away
+    assert table.chosen() == [2]
+    _click(table, 3, 1, Qt.KeyboardModifier.ControlModifier)
+    assert table.chosen() == [2, 3]
+    _click(table, 1, 1)
+    assert table.chosen() == [1]
+    _click(table, 3, 1, Qt.KeyboardModifier.ShiftModifier)
+    assert table.chosen() == [1, 2, 3]
+    _click(table, 1, 0)
+    _click(table, 2, 0)
+    _click(table, 3, 0)
+    assert table.chosen() == [] and not view.tabs.isEnabled()
+
+
+def test_comparing_several_streams(several):
+    view = _streams(several)
+    view.table.choose([0, 1, 3])
+    several.grab()
+    assert view.facts.columnCount() == 4
+    packets = [view.facts.item(4, c).text() for c in range(4)]
+    assert packets == ["Packets", "20", "19", "17"]
+    assert not view.tabs.isTabEnabled(2)
+
+    view.tabs.setCurrentIndex(1)
+    assert view.packet_model.rowCount() == 56 and not view.packets.isColumnHidden(1)
+    view.filter_btn.click()
+    assert len(several.packet_table.shown_positions()) == 56
+
+    # The choice survives an edit elsewhere.
+    several.packet_table.highlight([0])
+    several._duplicate_selected()
+    several.view_choice.set_value("streams")
+    assert view.table.chosen() == [0, 1, 3]
+    view.table.choose([1])
+    assert view.tabs.isTabEnabled(2) and view.packets.isColumnHidden(1)

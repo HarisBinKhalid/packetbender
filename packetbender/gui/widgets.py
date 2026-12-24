@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QPointF,
+    QRectF,
+    Qt,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -15,6 +24,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionButton,
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
@@ -52,6 +62,33 @@ def picture(pixmap) -> QLabel:
     result.setPixmap(pixmap)
     result.setFixedSize(pixmap.deviceIndependentSize().toSize())
     return result
+
+
+def _draw_check(painter: QPainter, center: QPointF, checked: bool, enabled: bool = True) -> None:
+    """Qt's own checkboxes hardly show on a dark background."""
+    colors = theme.current()
+    box = QRectF(0, 0, 16, 16)
+    box.moveCenter(center)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    fill = colors.accent if enabled else colors.border
+    painter.setPen(QPen(QColor(fill if checked or not enabled else colors.muted), 1.4))
+    painter.setBrush(QColor(fill if checked else colors.surface))
+    painter.drawRoundedRect(box, 4, 4)
+    if checked:
+        painter.setPen(QPen(QColor(colors.on_accent if enabled else colors.muted), 2))
+        painter.drawPolyline([box.topLeft() + QPointF(*p) for p in ((4, 8), (7, 11), (12, 5))])
+    painter.restore()
+
+
+class CheckBox(QCheckBox):
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        box = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        _draw_check(QPainter(self), QRectF(box).center(), self.isChecked(), self.isEnabled())
 
 
 class ComboBox(QComboBox):
@@ -230,20 +267,39 @@ class Choice(QWidget):
         self.buttons[value].setChecked(True)
 
 
+class _CheckDelegate(QStyledItemDelegate):
+    """A checkbox that's ticked while its row is selected."""
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        super().paint(painter, option, index)
+        _draw_check(painter, QRectF(option.rect).center(),
+                    bool(option.state & QStyle.StateFlag.State_Selected))
+
+
 class ListTable(QTableWidget):
-    """A short read-only list to choose one thing from. Rows that differ
-    from the capture are marked."""
+    """A short read-only list to choose from. Rows that differ from the
+    capture are marked. With ``several``, more than one can be chosen: with
+    the checkboxes, or with Shift or Ctrl as in any list."""
 
     MAX_ROWS = 5  # shown before it scrolls
 
-    def __init__(self, columns: tuple[str, ...], widths: tuple[int, ...], name: str) -> None:
+    def __init__(self, columns: tuple[str, ...], widths: tuple[int, ...], name: str,
+                 several: bool = False) -> None:
+        self.several = several
+        if several:
+            columns, widths = ("", *columns), (38, *widths)
         super().__init__(0, len(columns))
         self.setAccessibleName(name)
         self.setHorizontalHeaderLabels(columns)
         self.setShowGrid(False)
         self.setWordWrap(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection if several
+            else QAbstractItemView.SelectionMode.SingleSelection
+        )
+        if several:
+            self.setItemDelegateForColumn(0, _CheckDelegate(self))
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.verticalHeader().hide()
         self.verticalHeader().setDefaultSectionSize(32)
@@ -254,14 +310,42 @@ class ListTable(QTableWidget):
         for i, width in enumerate(widths):
             self.setColumnWidth(i, width)
 
-    def show_rows(self, rows: list[tuple[str, tuple]], chosen: int) -> None:
+    def selectionCommand(self, index, event=None):  # noqa: N802 - Qt override
+        flag = QItemSelectionModel.SelectionFlag
+        if self.several and index.isValid() and index.column() == 0 and isinstance(
+            event, QMouseEvent
+        ) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # A checkbox changes only its own row.
+            pressed = event.type() in (QEvent.Type.MouseButtonPress,
+                                       QEvent.Type.MouseButtonDblClick)
+            return flag.Toggle | flag.Rows if pressed else flag.NoUpdate
+        return super().selectionCommand(index, event)
+
+    def chosen(self) -> list[int]:
+        return sorted(i.row() for i in self.selectionModel().selectedRows())
+
+    def choose(self, rows: list[int]) -> None:
+        model, flag = self.selectionModel(), QItemSelectionModel.SelectionFlag
+        selection = QItemSelection()
+        for row in rows:
+            index = self.model().index(row, 0)
+            selection.select(index, index)
+        if rows:
+            model.setCurrentIndex(self.model().index(rows[0], int(self.several)), flag.NoUpdate)
+        model.select(selection, flag.ClearAndSelect | flag.Rows)
+
+    def show_rows(self, rows: list[tuple[str, tuple]], chosen: list[int]) -> None:
         """``rows`` holds (state, texts); state as in ``calls.Step``."""
         colors = theme.current()
         shades = {"changed": colors.edited, "added": colors.success, "removed": colors.danger}
         self.setRowCount(len(rows))
         for r, (state, texts) in enumerate(rows):
-            for c, text in enumerate(texts):
-                mark = c == 0 and state
+            if self.several:
+                tick = QTableWidgetItem()
+                tick.setToolTip("Tick several to compare them")
+                self.setItem(r, 0, tick)
+            for c, text in enumerate(texts, int(self.several)):
+                mark = c == int(self.several) and state
                 item = QTableWidgetItem(f"●  {text}" if mark else text)
                 item.setToolTip(text)
                 if mark:
@@ -271,8 +355,7 @@ class ListTable(QTableWidget):
         height = self.horizontalHeader().sizeHint().height() + 4
         self.setFixedHeight(height + 32 * max(1, min(len(rows), self.MAX_ROWS))
                             + self.horizontalScrollBar().sizeHint().height())
-        if rows:
-            self.selectRow(chosen)
+        self.choose(chosen if rows else [])
 
 
 class ChangeList(QFrame):

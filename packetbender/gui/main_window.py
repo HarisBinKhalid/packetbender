@@ -300,7 +300,7 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.call_view)
         self.stream_view = StreamView()
         self.stream_view.packet_requested.connect(self._open_from_view)
-        self.stream_view.filter_requested.connect(self._filter_stream)
+        self.stream_view.filter_requested.connect(self._filter_streams)
         self.stream_view.editor.apply_requested.connect(self._edit_stream)
         self.view_stack.addWidget(self.stream_view)
         list_layout = QVBoxLayout(packets_page)
@@ -695,13 +695,8 @@ class MainWindow(QMainWindow):
 
     def _revert_selected(self, clicked: int | None = None) -> None:
         # A SIP message over several TCP packets only makes sense as a whole.
-        targets = {
-            q for p in self._target_positions(clicked)
-            for q in message_positions(self.model.records, p)
-        }
-        chosen = [
-            p for p in sorted(targets) if self.model.records[p].differs
-        ]
+        targets = message_positions(self.model.records, self._target_positions(clicked))
+        chosen = [p for p in targets if self.model.records[p].differs]
         if not chosen:
             return
         if self.current_index in chosen:
@@ -917,12 +912,12 @@ class MainWindow(QMainWindow):
         self.view_choice.set_value(PACKETS)
         self._filter_by(text)
 
-    def _filter_stream(self, stream) -> None:
-        self._show_in_list(
-            f"rtp.ssrc == {stream.ssrc} and ip.src == {stream.src} "
-            f"and udp.srcport == {stream.sport} and ip.dst == {stream.dst} "
-            f"and udp.dstport == {stream.dport}"
-        )
+    def _filter_streams(self, streams: list) -> None:
+        each = [
+            f"rtp.ssrc == {s.ssrc} and ip.src == {s.src} and udp.srcport == {s.sport} "
+            f"and ip.dst == {s.dst} and udp.dstport == {s.dport}" for s in streams
+        ]
+        self._show_in_list(each[0] if len(each) == 1 else " or ".join(f"({e})" for e in each))
 
     def _edit_stream(self, stream, edit) -> None:
         before = self.model.records
@@ -953,7 +948,7 @@ class MainWindow(QMainWindow):
             self.stream_view.tabs.setCurrentIndex(0)  # show what it did
 
     def _open_message_start(self) -> None:
-        self._open_editor(message_positions(self.model.records, self.current_index)[0])
+        self._open_editor(message_positions(self.model.records, [self.current_index])[0])
         self.packet_table.highlight([self.current_index])
 
     def _close_editor(self) -> None:
@@ -1097,8 +1092,8 @@ class MainWindow(QMainWindow):
         many = f" {len(targets):,} packets" if len(targets) > 1 else ""
         add(f"Duplicate{many}", lambda: self._duplicate_selected(position), "copy")
         add(f"Revert{many} to captured", lambda: self._revert_selected(position), "revert",
-            any(self.model.records[p].differs for t in targets
-                for p in message_positions(self.model.records, t)))
+            any(self.model.records[p].differs
+                for p in message_positions(self.model.records, targets)))
         add(f"Delete{many}", lambda: self._delete_selected(position), "trash")
         menu.exec(where)
 

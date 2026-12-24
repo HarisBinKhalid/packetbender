@@ -103,7 +103,7 @@ class CallView(QWidget):
                 clock(call.duration), f"{len(call.positions):,}", f"{len(call.streams):,}",
             )))
         self._loading = True
-        self.table.show_rows(rows, chosen)
+        self.table.show_rows(rows, [chosen])
         self._loading = False
         self._show_call()
 
