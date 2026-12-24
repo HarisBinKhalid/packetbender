@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Calls view**: every call in the capture with its status and length, drawn as a ladder diagram of its messages and RTP streams. Click a message to edit it.
+- **RTP streams view**: codec, loss, jitter and other figures for each stream, a timeline, and its packets.
+- **Before and after**: calls and streams are compared with how they were captured. Changed, added and deleted messages are marked, with a summary of what changed and in how many packets. Calls can be shown side by side.
+- **Edit a whole RTP stream**: SSRC, payload type, first sequence number and timestamp, closing gaps, addresses and ports. Replace the audio with silence or a WAV file (PCMU and PCMA), or with the audio of another stream of the same codec. PCMU and PCMA can be converted to each other.
+- Apply an edit to the whole call or RTP stream a packet belongs to.
+- SIP messages that span several TCP packets are shown and edited as one message.
 - **Windows support**: `build.ps1`, a PowerShell counterpart to `build.sh`, builds a standalone `dist\packetbender.exe` via the same `packetbender.spec` PyInstaller spec used on Linux/macOS. No application code changes were needed — `packetbender/core` and `packetbender/gui` were already pure Python with no OS-specific paths; verified by running the full test suite (71 passed), the PyInstaller build, and the resulting executable on Windows 11. README now documents Windows-specific install/build steps (`.venv\Scripts\Activate.ps1`, `.\build.ps1`) alongside the existing Linux/macOS ones.
 - **Apply an edit to many packets from the packet editor.** Change any value, then choose this packet, the selected, the filtered or all packets. A live count shows how many will change. Edits can match the same value, matching text inside a value, or overwrite anything, and addresses and ports can be changed in both directions of a conversation at once. Works for layer fields, SIP start lines and headers, SDP/body lines, RTP fields and payloads.
 - **Filters**, in the style of Wireshark's: `ip.src == 10.0.0.1 and not rtp`, `sip.method == INVITE`, `sip.from contains alice`. Every SIP header in the capture can be used. Searching for plain text still works.
@@ -35,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving now writes packets you didn't edit back byte-for-byte. Previously every packet had its lengths and checksums recalculated on save, edited or not.
 
 ### Fixed
+- pcapng files were saved as classic pcap, even when named `.pcapng`, losing interface details, comments and name tables. They are now saved as pcapng with all of that kept. Saving one as `.pcap` says what is lost.
+- Changing the length of a TCP packet left the rest of the connection with wrong sequence and acknowledgement numbers.
+- Editing a SIP message that shared a TCP packet with another message, or continued in the next packet, wrote a wrong `Content-Length`.
+- Edited packets that grew were saved with an original length smaller than their contents.
+- Timestamps in nanosecond captures were rounded to microseconds when saved, and captures with an unknown link-layer type couldn't be saved.
 - Both build scripts checked only "does `.venv` exist," not "is it a venv for *this* OS" — a `.venv` carried over from a checkout on the other platform (e.g. Linux's `bin/` copied onto a Windows machine, which has `Scripts/` instead) would pass that check and then fail on the first `pip`/`pyinstaller` call. Both scripts now check for the platform-specific interpreter path (`.venv/bin/python` / `.venv\Scripts\python.exe`) and recreate the venv if it's missing.
 - Layers tab edits were silently discarded when selecting another packet, saving, or opening Bulk Edit without pressing Apply first.
 - Saving converted CRLF line endings in SIP bodies to LF, even in packets nobody edited. Applying an edit also altered line endings and some binary bytes in payloads that weren't themselves edited.

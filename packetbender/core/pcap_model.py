@@ -348,6 +348,7 @@ class PcapModel:
         self.linktype: int | None = None
         self._container: capture_file.PcapngFile | None = None
         self._nanoseconds = False
+        self._snaplen: int | None = None
         # Set when the capture's link-layer type isn't one Scapy has a
         # dissector for, so every packet loaded as opaque bytes instead of
         # being parsed into Ethernet/IP/etc. Surfaced by the GUI so this
@@ -361,7 +362,7 @@ class PcapModel:
         records: list[PacketRecord] = []
         unrecognized_count = 0
 
-        container, nanoseconds, linktype = None, False, None
+        container, nanoseconds, linktype, snaplen = None, False, None, None
         if capture_file.is_pcapng(path):
             # Link-layer types belong to interfaces here, so there's no
             # single one to report; None means "not applicable".
@@ -369,7 +370,7 @@ class PcapModel:
             source = nullcontext()
         else:
             source = PcapReader(path)
-            linktype, nanoseconds = source.linktype, source.nano
+            linktype, nanoseconds, snaplen = source.linktype, source.nano, source.snaplen
             packets = ((pkt, None) for pkt in source)
         with source:
             for i, (pkt, origin) in enumerate(packets):
@@ -392,6 +393,7 @@ class PcapModel:
         self.path = path
         self.linktype = linktype
         self._container, self._nanoseconds = container, nanoseconds
+        self._snaplen = snaplen
 
         if unrecognized_count:
             if self.linktype is None:
@@ -427,5 +429,5 @@ class PcapModel:
         if path.lower().endswith(".pcapng"):
             capture_file.write_pcapng(path, records, self._container)
             return ""
-        capture_file.write_pcap(path, records, self._nanoseconds)
+        capture_file.write_pcap(path, records, self._nanoseconds, self._snaplen)
         return capture_file.loses_when_saved_as_pcap(self._container, records)

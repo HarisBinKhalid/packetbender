@@ -106,9 +106,9 @@ def test_apply_to_selected_packets(window):
 
 def test_unavailable_scopes_are_disabled(window):
     items = window.apply_bar.scope_combo.model()
-    assert [items.item(i).isEnabled() for i in range(4)] == [True, False, False, True]
+    assert [items.item(i).isEnabled() for i in range(5)] == [True, True, False, False, True]
     window._filter_by("5061")
-    assert items.item(2).isEnabled()
+    assert items.item(3).isEnabled()
     window.apply_bar.set_scope("filtered")
     window._clear_filter()
     assert window.apply_bar.scope() == "this"

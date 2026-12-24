@@ -232,6 +232,8 @@ def _stylesheet(t: Theme) -> str:
     QHeaderView::section:hover {{ color: {t.text}; }}
     QTableCornerButton::section {{ background: {t.surface}; border: none; }}
 
+    QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
+
     QTabWidget::pane {{ border: none; }}
     QTabWidget::tab-bar {{ left: 0; }}
     QTabBar {{ background: transparent; }}

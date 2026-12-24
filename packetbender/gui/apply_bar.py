@@ -19,6 +19,7 @@ from packetbender.gui import theme
 from packetbender.gui.widgets import ComboBox, label, set_state
 
 SCOPE_THIS = "this"
+SCOPE_CONVERSATION = "conversation"
 SCOPE_SELECTED = "selected"
 SCOPE_FILTERED = "filtered"
 SCOPE_ALL = "all"
@@ -54,7 +55,7 @@ class ApplyBar(QFrame):
         form.setColumnStretch(1, 1)
         self.scope_combo = ComboBox()
         self.scope_combo.setAccessibleName("Packets to apply to")
-        for scope in (SCOPE_THIS, SCOPE_SELECTED, SCOPE_FILTERED, SCOPE_ALL):
+        for scope in (SCOPE_THIS, SCOPE_CONVERSATION, SCOPE_SELECTED, SCOPE_FILTERED, SCOPE_ALL):
             self.scope_combo.addItem("", scope)
         form.addWidget(label("Apply to", "muted"), 0, 0)
         form.addWidget(self.scope_combo, 0, 1)
@@ -110,10 +111,17 @@ class ApplyBar(QFrame):
             both_directions=self.both_check.isChecked() and self._both_applies(),
         )
 
-    def set_scope_counts(self, selected: int, filtered: int | None, total: int) -> None:
-        """``filtered`` is None when no filter is active."""
+    def set_scope_counts(self, selected: int, filtered: int | None, total: int,
+                         conversation: tuple[str, int] = ("", 0)) -> None:
+        """``filtered`` is None when no filter is active. ``conversation`` is
+        what this packet belongs to ("call" or "stream") and its size."""
+        kind, size = conversation
         rows = (
             (SCOPE_THIS, "This packet only", True),
+            (SCOPE_CONVERSATION, {
+                "call": f"This whole call, with its RTP ({size:,})",
+                "stream": f"This whole RTP stream ({size:,})",
+            }.get(kind, "This whole call or stream (not in one)"), size > 1),
             (SCOPE_SELECTED, f"Selected packets ({selected:,})", selected > 1),
             (SCOPE_FILTERED, "Filtered packets (no filter set)" if filtered is None
              else f"Filtered packets ({filtered:,})", bool(filtered)),

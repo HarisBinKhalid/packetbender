@@ -254,7 +254,9 @@ def _new_pcapng(records: list) -> bytes:
     return b"".join(parts)
 
 
-def write_pcap(path: str, records: list, nanoseconds: bool = False) -> None:
+def write_pcap(path: str, records: list, nanoseconds: bool = False,
+               snaplen: int | None = None) -> None:
+    """``snaplen`` is the longest packet the original file allowed."""
     linktype = link_type(records[0], records[0].linktype) if records else _ETHERNET
     ticks_per_second = 1_000_000_000 if nanoseconds else 1_000_000
     magic = 0xA1B23C4D if nanoseconds else 0xA1B2C3D4
@@ -267,7 +269,8 @@ def write_pcap(path: str, records: list, nanoseconds: bool = False) -> None:
                                 ticks_per_second)
         parts += (struct.pack("<4I", seconds, ticks, len(content),
                               _wire_length(record, content)), content)
-    header = struct.pack("<IHHiIII", magic, 2, 4, 0, 0, max(longest, 262144), linktype)
+    header = struct.pack("<IHHiIII", magic, 2, 4, 0, 0, max(longest, snaplen or 262144),
+                         linktype)
     with open(path, "wb") as f:
         f.write(header + b"".join(parts))
 

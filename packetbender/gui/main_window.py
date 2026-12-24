@@ -35,16 +35,26 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from packetbender.core import rtp_tools
+from packetbender.core.calls import analyse
 from packetbender.core.edits import apply_changes, diff_records, would_change
 from packetbender.core.packet_filter import CaptureIndex, PacketView, quote
 from packetbender.core.pcap_model import PcapModel
 from packetbender.core.tcp_stream import message_positions, settle
 from packetbender.gui import theme
-from packetbender.gui.apply_bar import SCOPE_ALL, SCOPE_FILTERED, SCOPE_SELECTED, SCOPE_THIS
+from packetbender.gui.apply_bar import (
+    SCOPE_ALL,
+    SCOPE_CONVERSATION,
+    SCOPE_FILTERED,
+    SCOPE_SELECTED,
+    SCOPE_THIS,
+)
+from packetbender.gui.call_view import CallView
 from packetbender.gui.filter_bar import FilterBar
 from packetbender.gui.packet_editor import PacketEditor
 from packetbender.gui.packet_table import PacketTable
-from packetbender.gui.widgets import label, picture, set_state
+from packetbender.gui.stream_view import StreamView
+from packetbender.gui.widgets import Choice, label, picture, set_state
 
 APP_NAME = "PacketBender"
 BASE_TITLE = "PacketBender — Packet Editor"
@@ -55,6 +65,7 @@ MAX_UNDO = 100
 MAX_RECENT = 6
 MAX_CHIPS = 6
 PREVIEW_DELAY_MS = 150
+PACKETS, CALLS, STREAMS = "packets", "calls", "streams"
 
 
 class _Cancelled(Exception):
@@ -84,6 +95,8 @@ class MainWindow(QMainWindow):
         self._shown_chips: list | None = None
         self._indexed_records: list | None = None
         self._views: list[PacketView] = []
+        self._analysis = self._captured_analysis = analyse([])
+        self._shown_analysis: dict = {}  # what the calls and streams views last showed
 
         self._build_ui()
         self._preview_timer = QTimer(self)
@@ -239,6 +252,34 @@ class MainWindow(QMainWindow):
         list_layout.setContentsMargins(1, 12, 1, 6)
         list_layout.setSpacing(9)
 
+        view_row = QHBoxLayout()
+        view_row.setContentsMargins(14, 0, 14, 0)
+        self.view_choice = Choice(((PACKETS, "Packets"), (CALLS, "Calls"),
+                                   (STREAMS, "RTP streams")))
+        self.view_choice.changed.connect(self._show_view)
+        view_row.addWidget(self.view_choice)
+        view_row.addStretch()
+        list_layout.addLayout(view_row)
+        self.view_stack = QStackedWidget()
+        list_layout.addWidget(self.view_stack, 1)
+        packets_page = QWidget()
+        self.view_stack.addWidget(packets_page)
+        self.call_view = CallView()
+        self.call_view.packet_requested.connect(self._open_from_view)
+        self.call_view.stream_requested.connect(self._open_stream)
+        self.call_view.filter_requested.connect(
+            lambda call_id: self._show_in_list(f"sip.call_id == {quote(call_id)}")
+        )
+        self.view_stack.addWidget(self.call_view)
+        self.stream_view = StreamView()
+        self.stream_view.packet_requested.connect(self._open_from_view)
+        self.stream_view.filter_requested.connect(self._filter_stream)
+        self.stream_view.editor.apply_requested.connect(self._edit_stream)
+        self.view_stack.addWidget(self.stream_view)
+        list_layout = QVBoxLayout(packets_page)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(9)
+
         search_row = QHBoxLayout()
         search_row.setContentsMargins(14, 0, 14, 0)
         self.filter_bar = FilterBar(self._has_matches)
@@ -308,6 +349,8 @@ class MainWindow(QMainWindow):
         self.editor.refresh_theme()
         self._refresh_pending()
         self.packet_table.viewport().update()
+        self.call_view.refresh_theme()
+        self.stream_view.refresh_theme()
 
     def _refresh_icons(self) -> None:
         for button, name in self._tool_buttons:
@@ -353,6 +396,8 @@ class MainWindow(QMainWindow):
         self._set_clean()
         self.editor.clear()
         self.packet_table.set_records(self.model.records, reset=True)
+        self._captured_analysis = analyse(self.model.captured)
+        self.view_choice.set_value(PACKETS)
         self._run_filter()
         self.pages.setCurrentWidget(self.capture_page)
         self._remember_recent(path)
@@ -669,6 +714,8 @@ class MainWindow(QMainWindow):
             return list(range(len(self.model.records)))
         if scope == SCOPE_FILTERED:
             return sorted(self.packet_table.proxy.visible or ())
+        if scope == SCOPE_CONVERSATION:
+            return self._analysis.around(self.current_index)[1]
         if scope == SCOPE_SELECTED:
             return self.packet_table.selected_positions()
         return [self.current_index]
@@ -771,6 +818,8 @@ class MainWindow(QMainWindow):
             return
         self.current_index = position
         self.editor.load(self.model.records[position], position)
+        self.call_view.set_current(position)
+        self._refresh_scopes()
 
     def _open_editor(self, position: int) -> None:
         if self.current_index != position:
@@ -779,6 +828,81 @@ class MainWindow(QMainWindow):
             self.editor.show()
             total = self.splitter.width()
             self.splitter.setSizes([int(total * 0.56), int(total * 0.44)])
+
+    # ------------------------------------------------------------------
+    # Calls and streams
+    # ------------------------------------------------------------------
+    def _show_view(self) -> None:
+        names = (PACKETS, CALLS, STREAMS)
+        self.view_stack.setCurrentIndex(names.index(self.view_choice.value()))
+        self._refresh_views()
+
+    def _refresh_views(self) -> None:
+        """Bring the calls or streams view up to date, if it's showing."""
+        view = self.view_stack.currentWidget()
+        if view not in (self.call_view, self.stream_view) or (
+            self._shown_analysis.get(view) is self._analysis
+        ):
+            return
+        self._shown_analysis[view] = self._analysis
+        source = self.packet_table.source
+        modified = {p for p in range(len(self.model.records)) if source.summary(p)["modified"]}
+        view.show_analysis(self._captured_analysis, self._analysis, modified)
+        if view is self.call_view:
+            view.set_current(self.current_index)
+
+    def _open_from_view(self, position: int) -> None:
+        self._open_editor(position)
+        if self.current_index == position:
+            self.packet_table.highlight([position])
+
+    def _open_stream(self, position: int) -> None:
+        self.view_choice.set_value(STREAMS)
+        self.stream_view.show_stream_of(position)
+
+    def _open_call(self, position: int) -> None:
+        self.view_choice.set_value(CALLS)
+        self.call_view.show_call_of(self.model.records[position].index)
+        self.call_view.set_current(position)
+
+    def _show_in_list(self, text: str) -> None:
+        self.view_choice.set_value(PACKETS)
+        self._filter_by(text)
+
+    def _filter_stream(self, stream) -> None:
+        self._show_in_list(
+            f"rtp.ssrc == {stream.ssrc} and ip.src == {stream.src} "
+            f"and udp.srcport == {stream.sport} and ip.dst == {stream.dst} "
+            f"and udp.dstport == {stream.dport}"
+        )
+
+    def _edit_stream(self, stream, edit) -> None:
+        before = self.model.records
+        if not self._settle():
+            return
+        if self.model.records is not before:
+            # The packet being edited was applied first, which may have
+            # changed this very stream.
+            stream = next((s for s in self._analysis.streams
+                           if s.positions == stream.positions), None)
+            if stream is None:
+                self.status.showMessage("That edit split the stream. Check it and try again.")
+                return
+        try:
+            with self._progress("Editing the stream", "Edited {:,} packets…") as progress:
+                records, changed = rtp_tools.apply(self.model.records, stream, edit, progress)
+        except _Cancelled:
+            self.status.showMessage("Cancelled. No packets were changed.")
+            return
+        except Exception as exc:  # noqa: BLE001 - scapy raises many types
+            self.status.showMessage(f"That edit can't be made: {exc}")
+            return
+        if not changed:
+            self.status.showMessage("The stream already has these values")
+            return
+        if self._commit(records, f"edit an RTP stream of {_packets(changed)}",
+                        f"Changed {_packets(changed)}. Ctrl+Z to undo."):
+            self.stream_view.tabs.setCurrentIndex(0)  # show what it did
 
     def _open_message_start(self) -> None:
         self._open_editor(message_positions(self.model.records, self.current_index)[0])
@@ -901,6 +1025,9 @@ class MainWindow(QMainWindow):
         if call_id:
             add("Show only this call",
                 lambda: self._filter_by(f"sip.call_id == {quote(call_id)}"), "filter")
+            add("Open this call as a diagram", lambda: self._open_call(position))
+        if self._analysis.around(position)[0] == "stream":
+            add("Open this RTP stream", lambda: self._open_stream(position))
         value = source.text(position, key)
         if key in ("src", "dst", "src_port", "dst_port") and value:
             field = "ip.addr" if key in ("src", "dst") else "port"
@@ -921,9 +1048,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _refresh_scopes(self) -> None:
         visible = self.packet_table.proxy.visible
+        kind, positions = self._analysis.around(self.current_index)
         self.apply_bar.set_scope_counts(
             len(self.packet_table.selected_positions()),
             None if visible is None else len(visible), len(self.model.records),
+            (kind, len(positions)),
         )
 
     def _refresh_state(self) -> None:
@@ -932,6 +1061,13 @@ class MainWindow(QMainWindow):
             self._indexed_records = records
             self._views = [self._view(p, record) for p, record in enumerate(records)]
             self.filter_bar.set_index(CaptureIndex(self._views))
+            self._analysis = analyse(records)
+            for name, title, found in (
+                (CALLS, "Calls", self._analysis.calls),
+                (STREAMS, "RTP streams", self._analysis.streams),
+            ):
+                self.view_choice.buttons[name].setText(f"{title}  {len(found):,}")
+            self._refresh_views()
         self._refresh_chips()
         self._refresh_scopes()
         self.save_action.setEnabled(bool(records))

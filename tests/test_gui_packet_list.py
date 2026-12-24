@@ -34,6 +34,7 @@ def window(app, tmp_path):
             / UDP(sport=5060 + i, dport=5060)
             / Raw(load=payload)
         )
+        pkt.time = 1_700_000_000 + i  # text filters look at times too
         packets.append(pkt)
 
     path = str(tmp_path / "test.pcap")

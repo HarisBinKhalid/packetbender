@@ -1,0 +1,147 @@
+"""The calls and RTP streams views, and editing from them."""
+
+import pytest
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QFileDialog
+from scapy.utils import wrpcap
+
+from packetbender.gui.main_window import MainWindow
+from tests.test_calls import call_packets
+from tests.test_rtp_tools import _wav
+
+
+@pytest.fixture
+def window(app, tmp_path):
+    path = str(tmp_path / "in.pcap")
+    wrpcap(path, call_packets())
+    w = MainWindow()
+    w.show()
+    w.open_file(path)
+    return w
+
+
+def _states(window):
+    return [r.state for r in window.call_view.now.canvas.rungs]
+
+
+def _calls(window):
+    window.view_choice.set_value("calls")
+    return window.call_view
+
+
+def _streams(window):
+    window.view_choice.set_value("streams")
+    return window.stream_view
+
+
+def test_clicking_a_message_opens_it(window):
+    view = _calls(window)
+    assert window.view_choice.buttons["calls"].text() == "Calls  1"
+    canvas = view.now.canvas
+    assert [r.kind for r in canvas.rungs].count("RTP") == 1
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, canvas.row_top(1) + 20))
+    assert window.current_index == 1 and window.editor.isVisible()
+    QTest.keyClick(canvas, Qt.Key.Key_Down)
+    assert window.current_index == 2
+    window.grab()  # draws everything
+
+
+def test_editing_a_whole_call_shows_in_the_comparison(window):
+    view = _calls(window)
+    view.now.clicked.emit(0)
+    window.editor.header_table.item(2, 1).setText("renamed")
+    window.apply_bar.set_scope("conversation")
+    window._refresh_pending()
+    assert window.apply_bar.apply_btn.text() == "Apply to 5 packets"
+    window._apply_pending()
+    assert _states(window).count("changed") == 5
+    assert "Call-ID:  call-1 → renamed   (5 packets)" in view.changes.text.text()
+
+    window.packet_table.highlight([1])
+    window._delete_selected()
+    assert len(_states(window)) == 5  # the deleted one leaves no hole here
+    view.mode.set_value("both")
+    window.grab()
+    old, new = view.captured.canvas.rungs, view.now.canvas.rungs
+    assert [r.state for r in old].count("removed") == 1 and not new[1].source
+    assert [r.height for r in old] == [r.height for r in new]
+    while window._undo:
+        window.undo()
+    assert view.changes.text.text() == "This call is as it was captured."
+
+
+def test_editing_a_stream(window):
+    _calls(window).stream_requested.emit(5)
+    view = _streams(window)
+    editor = view.editor
+    assert not editor.apply_btn.isEnabled()
+    editor.sequence.setText("70000")
+    assert not editor.error.isHidden() and not editor.apply_btn.isEnabled()
+    editor.sequence.setText("100")
+    editor.ssrc.setText("0xabc")
+    assert editor.apply_btn.text() == "Apply to 20 packets"
+    assert "65530 – 13  →  100 – 119" in editor.preview.text()
+    editor.apply_btn.click()
+    media = [r.rtp for r in window.model.records if r.has_rtp]
+    assert [r.sequence for r in media] == list(range(100, 120))
+    assert {r.ssrc for r in media} == {0xABC}
+    assert "SSRC:  0x00000007 → 0x00000abc" in view.changes.text.text()
+    assert editor.ssrc.text() == "0x00000abc"
+    view.tabs.setCurrentIndex(1)
+    assert view.packet_model.index(0, 2).data() == "65530 → 100"
+    window.grab()
+    window.undo()
+    assert not any(r.is_modified() for r in window.model.records)
+
+
+def test_audio_choices(window, tmp_path, monkeypatch):
+    editor = _streams(window).editor
+    path = _wav(tmp_path / "a.wav", [5000] * 8000)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_k: (path, ""))
+    editor.audio.setCurrentIndex(2)
+    assert "1.0 seconds" in editor.audio_note.text()
+    editor.new_type.setText("8")
+    assert not editor.convert.isHidden()
+    editor.convert.setChecked(True)
+    editor.apply_btn.click()
+    media = [r for r in window.model.records if r.has_rtp]
+    assert {r.rtp.payload_type for r in media} == {8}
+    assert len({r.rtp_media for r in media}) == 1 and media[0].rtp_media != b"\xff" * 160
+
+    # Choosing no file, or a bad one, goes back to keeping the audio.
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_k: ("", ""))
+    editor.audio.setCurrentIndex(2)
+    assert editor.audio.currentIndex() == 0 and not editor.apply_btn.isEnabled()
+
+
+def test_an_edit_in_progress_is_kept_when_editing_its_stream(window):
+    window._open_editor(5)
+    marker = window.editor.rtp_edits["marker"]
+    marker.clear()
+    QTest.keyClicks(marker, "1")
+    editor = _streams(window).editor
+    editor.ssrc.setText("9")
+    editor.apply_btn.click()
+    record = window.model.records[5]
+    assert (record.rtp.marker, record.rtp.ssrc) == (1, 9)
+
+
+def test_showing_calls_and_streams_in_the_list(window):
+    _calls(window).filter_btn.click()
+    assert window.view_choice.value() == "packets"
+    assert window.packet_table.shown_positions() == [0, 1, 2, 23, 24]
+    _streams(window).filter_btn.click()
+    assert window.packet_table.shown_positions() == list(range(3, 23))
+
+
+def test_a_capture_without_calls(app, tmp_path):
+    path = str(tmp_path / "in.pcap")
+    wrpcap(path, call_packets()[3:4])
+    window = MainWindow()
+    window.show()
+    window.open_file(path)
+    for view in (_calls(window), _streams(window)):
+        assert not view.filter_btn.isEnabled()
+        window.grab()
+    window._toggle_theme()

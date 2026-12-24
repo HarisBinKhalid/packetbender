@@ -33,14 +33,24 @@ value.
 ## Features
 
 - **Edit once, apply anywhere.** Change a value in the packet editor, then
-  apply it to this packet, the selected packets, the filtered ones or all of
-  them. You see how many packets will change before you apply.
+  apply it to this packet, its whole call or RTP stream, the selected
+  packets, the filtered ones or all of them. You see how many packets will change before you apply.
   - *Only where the value is the same* changes matching packets only.
   - *The same text appears in the field* replaces just the part you edited,
     e.g. an IP address inside `From` headers that have different tags.
   - *The field exists* overwrites whatever is there.
   - *Also change it on the other side* covers replies, where the address or
     port is on the opposite end.
+- **Calls view**: each call as a ladder diagram, next to how it was captured
+  if you like. Changed, added and deleted messages are marked, with a summary of
+  what changed. Click a message to edit it.
+- **RTP streams view**: loss, jitter, codec and a timeline for each stream,
+  before and after your edits. **Edit stream** changes the whole stream at once:
+  SSRC, payload type, numbering, addresses, or the audio itself (silence or a WAV
+  file for PCMU and PCMA, or another stream's audio with the same codec).
+- **TCP** sequence numbers are kept right when an edit changes a packet's
+  length, and SIP messages that span packets are edited as one.
+- **pcapng** files keep their interfaces, comments and name tables.
 - **Undo and redo** everything, or revert packets to how they were captured.
 - **Packet list** with sorting, optional columns (right-click the header),
   protocol buttons, and a filter bar (see below). Right-click a packet to show only its call, or to duplicate

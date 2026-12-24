@@ -138,6 +138,14 @@ def test_damaged_pcapng_is_an_error_not_a_crash(capture, tmp_path):
         _load(bad)
 
 
+@pytest.mark.parametrize("snaplen", [65535, 262144])
+def test_unedited_pcap_is_saved_byte_for_byte(tmp_path, snaplen):
+    source, out = tmp_path / "in.pcap", tmp_path / "out.pcap"
+    wrpcap(str(source), [Ether(_packet(b"hello"))], snaplen=snaplen, endianness="<")
+    _load(source).save(str(out))
+    assert out.read_bytes() == source.read_bytes()
+
+
 def test_pcap_original_length_follows_edits(tmp_path):
     path = str(tmp_path / "in.pcap")
     packets = [Ether(_packet(b"hello")) for _ in range(2)]

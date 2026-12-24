@@ -72,12 +72,18 @@ packetbender/
     edits.py                 # Diff an edited packet, replay the changes on others
     packet_filter.py          # Filter language (parse, FilterError, suggest)
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
+    capture_file.py            # pcapng reader/writer and pcap writer (byte level)
+    tcp_stream.py               # TCP renumbering, SIP messages spanning packets
+    calls.py                     # Calls and RTP streams, and comparing two versions
+    rtp_tools.py                 # Edits to a whole RTP stream, G.711, WAV reading
   gui/
     main_window.py            # Files, undo history, filtering, applying edits
     packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
     packet_editor.py            # Editor panel; loads and writes back one record
     filter_bar.py                # Filter bar: suggestions, mistake highlighting
     apply_bar.py                 # Pending changes, scope and match options, Apply
+    call_view.py, ladder.py       # Calls view and its diagram
+    stream_view.py, stream_editor.py  # RTP streams view and its edit form
     theme.py, widgets.py          # Stylesheet/icons; shared widgets
   app.py                       # QApplication entry point
 tests/                          # Mirrors core/ + a few GUI-level test files
@@ -137,6 +143,29 @@ re-evaluated after an edit, so edited packets don't vanish from the list.
 `PacketRecord.encode()` remembers the built bytes because Scapy is slow
 (about 1 ms per packet). `apply_edits()` clears it.
 
+### TCP, calls and streams
+
+**Every change goes through `_commit()`**, which calls `tcp_stream.settle()` to
+fix the TCP connections it touched. Don't assign `model.records` directly.
+`settle()` works out numbers from what was *captured* (`record.tcp`), not from
+the previous numbers, so edits, reverts and undo can't drift apart. A number
+the user typed is left alone.
+
+On TCP, `record.sip` is the whole message on the packet where it starts.
+`sip_rest` is the end of it that later packets carry; those have `continues` set
+and `is_sip_part` true, and aren't edited directly. A packet can end one message
+and start another. Resent segments are recognized by their captured numbers;
+editing only the original leaves the copy as it was.
+
+**Before and after** compares `model.captured` (the list as loaded, never
+changed) with `model.records`. Packets are matched by `record.index`, which
+copies keep, so a stream is still the same one after its SSRC and ports change.
+Calls are found by Call-ID, and streams are tied to calls by the addresses in SDP.
+
+**pcapng**: every block of the file is kept and packets point to theirs
+(`record.origin`). Only edited packets are rebuilt. Packet times are copied from
+the original block, so a feature that edits times must change `_packet_block()`.
+
 ## Bugs found and fixed (read before touching related code)
 
 These were real, user-reported bugs against the actual capture file, not
@@ -150,9 +179,10 @@ underlying traps are non-obvious and easy to reintroduce.
    in `layer_fields.py` does this. If you ever bypass `apply_edits()`, you
    will hit this again.
 
-2. **PcapNgReader has no `.linktype` attribute** (unlike classic `PcapReader`
-   — pcapng stores link-layer type per-interface). `PcapModel.load()` uses
-   `getattr(reader, "linktype", None)`.
+2. **pcapng has no single link type**: it belongs to each interface, so
+   `model.linktype` is `None` for these files. Scapy's own pcapng reader mixes
+   up interfaces when a file has several sections, and its writer loses most of
+   the file, which is why `capture_file.py` exists.
 
 3. **Unrecognized/misdissected link-layer type → everything shows as opaque
    `Raw`.** `PcapModel.load()` retries as Ethernet, then bare IP, before

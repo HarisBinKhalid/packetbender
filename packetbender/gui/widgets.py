@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
     QComboBox,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -192,3 +200,110 @@ class BadgeDelegate(QStyledItemDelegate):
         painter.setPen(color)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()
+
+
+class Choice(QWidget):
+    """A row of buttons of which one is pressed."""
+    changed = pyqtSignal()
+
+    def __init__(self, options: tuple[tuple[str, str], ...]) -> None:
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self._group = QButtonGroup(self)
+        self.buttons: dict[str, QPushButton] = {}
+        for value, text in options:
+            button = QPushButton(text)
+            button.setObjectName("chip")
+            button.setCheckable(True)
+            self._group.addButton(button)
+            self.buttons[value] = button
+            row.addWidget(button)
+        next(iter(self.buttons.values())).setChecked(True)
+        self._group.buttonToggled.connect(lambda _b, on: on and self.changed.emit())
+
+    def value(self) -> str:
+        return next(v for v, b in self.buttons.items() if b.isChecked())
+
+    def set_value(self, value: str) -> None:
+        self.buttons[value].setChecked(True)
+
+
+class ListTable(QTableWidget):
+    """A short read-only list to choose one thing from. Rows that differ
+    from the capture are marked."""
+
+    MAX_ROWS = 5  # shown before it scrolls
+
+    def __init__(self, columns: tuple[str, ...], widths: tuple[int, ...], name: str) -> None:
+        super().__init__(0, len(columns))
+        self.setAccessibleName(name)
+        self.setHorizontalHeaderLabels(columns)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(32)
+        header = self.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header.setStretchLastSection(True)
+        for i, width in enumerate(widths):
+            self.setColumnWidth(i, width)
+
+    def show_rows(self, rows: list[tuple[str, tuple]], chosen: int) -> None:
+        """``rows`` holds (state, texts); state as in ``calls.Step``."""
+        colors = theme.current()
+        shades = {"changed": colors.edited, "added": colors.success, "removed": colors.danger}
+        self.setRowCount(len(rows))
+        for r, (state, texts) in enumerate(rows):
+            for c, text in enumerate(texts):
+                mark = c == 0 and state
+                item = QTableWidgetItem(f"●  {text}" if mark else text)
+                item.setToolTip(text)
+                if mark:
+                    item.setForeground(QColor(shades[state]))
+                    item.setToolTip(f"{text}\n{state.capitalize()} since it was captured")
+                self.setItem(r, c, item)
+        height = self.horizontalHeader().sizeHint().height() + 4
+        self.setFixedHeight(height + 32 * max(1, min(len(rows), self.MAX_ROWS))
+                            + self.horizontalScrollBar().sizeHint().height())
+        if rows:
+            self.selectRow(chosen)
+
+
+class ChangeList(QFrame):
+    """What was edited, one line per distinct change."""
+
+    MAX_LINES = 5
+
+    def __init__(self, margin: int = 14) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(margin, 0, margin, 0)
+        self.text = label(wrap=True)
+        layout.addWidget(self.text)
+        self._has_changes = False
+
+    def show_changes(self, changes: list, otherwise: str) -> None:
+        """``changes`` holds ``calls.Difference`` objects."""
+        def line(change) -> str:
+            packets = f"{change.count:,} packet{'' if change.count == 1 else 's'}"
+            return f"●  {change.label}:  {change.text}   ({packets})"
+        lines = [line(c) for c in changes[:self.MAX_LINES]]
+        if len(changes) > self.MAX_LINES:
+            lines.append(f"and {len(changes) - self.MAX_LINES} more")
+            self.setToolTip("\n".join(line(c) for c in changes[:40]))
+        else:
+            self.setToolTip("")
+        self._has_changes = bool(lines)
+        self.text.setText("\n".join(lines) or otherwise)
+        self.setVisible(bool(lines or otherwise))
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        colors = theme.current()
+        self.text.setStyleSheet(f"color: {colors.edited if self._has_changes else colors.muted};")
