@@ -1,927 +1,929 @@
-"""Main application window: packet list + per-packet field editors.
+"""Main window: ties the packet list, the editor and the open file together.
 
-Every packet gets a generic "Layers" tab for editing L2-L4 header fields
-(Ethernet/IP/UDP/TCP/...). Packets with a recognized application payload
-additionally get a protocol-specific tab (SIP, RTP, SDP, or XML today);
-anything else falls back to a raw-bytes text editor. SDP/XML carried as a
-SIP body get the same structured editors nested inside the SIP tab.
+Edits never modify a record in place. Each one builds a new list of
+records in which the edited packets are replaced by changed copies, and
+the previous list goes on the undo stack. That makes undo, redo and "are
+there unsaved changes" simple comparisons between lists, and costs only
+the packets that changed.
 """
 
 from __future__ import annotations
 
 import copy
 import os
-from xml.parsers.expat import ExpatError
+import time
+from contextlib import contextmanager
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QKeySequence
+from PyQt6.QtCore import QSettings, QSize, Qt, QTimer
+from PyQt6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QDialog,
+    QApplication,
+    QButtonGroup,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
-    QHeaderView,
-    QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QPlainTextEdit,
+    QProgressDialog,
     QPushButton,
     QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
-    QTabWidget,
-    QToolBar,
+    QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
-from scapy.packet import Raw
 
-from packetbender.core.bulk_edit import bulk_set_layer_field, bulk_set_sip_header
-from packetbender.core.layer_fields import field_rows, parse_field_value
+from packetbender.core.edits import apply_changes, diff_records, would_change
 from packetbender.core.pcap_model import PcapModel
-from packetbender.core.sdp_message import SdpLine, SdpMessage, looks_like_sdp
-from packetbender.core.sip_message import SipHeader, SipMessage
-from packetbender.core.xml_message import looks_like_xml, pretty_print
-from packetbender.gui.bulk_edit_dialog import BulkEditDialog
+from packetbender.gui import theme
+from packetbender.gui.apply_bar import SCOPE_ALL, SCOPE_FILTERED, SCOPE_SELECTED, SCOPE_THIS
+from packetbender.gui.packet_editor import PacketEditor
+from packetbender.gui.packet_table import PacketTable
+from packetbender.gui.widgets import label, picture, set_state
 
-# (summary dict key, header label, visible by default, sort kind).
-# Column position here is fixed; visibility is toggled via the header's
-# right-click menu rather than by adding/removing actual columns, so a
-# hidden column's data still exists (for filtering/sorting) - it's just
-# not shown.
-COLUMN_DEFS = (
-    ("index", "#", True, "int"),
-    ("time", "Time", True, "float"),
-    ("src", "Source", True, "str"),
-    ("dst", "Destination", True, "str"),
-    ("src_port", "Src Port", False, "int"),
-    ("dst_port", "Dst Port", False, "int"),
-    ("ttl", "TTL", False, "int"),
-    ("proto", "Protocol", True, "str"),
-    ("length", "Length", True, "int"),
-    ("info", "Info", True, "str"),
-)
-
-HEADER_COLUMNS = ("Header", "Value")
-LAYER_COLUMNS = ("Layer", "Field", "Value", "Auto")
-SDP_COLUMNS = ("Type", "Value")
-
-RTP_FIELDS = (
-    "version", "padding", "extension", "csrc_count",
-    "marker", "payload_type", "sequence", "timestamp", "ssrc",
-)
-
-SDP_CONTENT_TYPES = ("application/sdp",)
-
+APP_NAME = "PacketBender"
 BASE_TITLE = "PacketBender — Packet Editor"
+PCAP_FILTER = "Packet captures (*.pcap *.pcapng *.cap);;All files (*)"
+
+MAX_UNDO = 100
+MAX_RECENT = 6
+MAX_CHIPS = 6
+PREVIEW_DELAY_MS = 150
 
 
-def _is_xml_content_type(content_type: str) -> bool:
-    return content_type in ("application/xml", "text/xml") or content_type.endswith("+xml")
-
-
-def _editor_text(edit: QPlainTextEdit) -> str:
-    """Like toPlainText(), which would also turn non-breaking spaces (byte
-    0xA0 in a Latin-1 payload) into ordinary ones."""
-    return edit.document().toRawText().replace("\u2029", "\n")
-
-
-def _restore_newlines(text: str, original: str) -> str:
-    """Qt text editors only hold bare LFs; put back the CRLFs that SIP and
-    SDP use unless the original text was itself LF-only."""
-    if "\n" in original and "\r\n" not in original:
-        return text
-    return text.replace("\n", "\r\n")
-
-
-class NumericTableWidgetItem(QTableWidgetItem):
-    """QTableWidgetItem sorts by comparing display text by default, which
-    orders "115" before "86" lexicographically. This compares the actual
-    numeric value instead, while keeping whatever text is shown."""
-
-    def __init__(self, text: str, sort_value: float) -> None:
-        super().__init__(text)
-        self.sort_value = sort_value
-
-    def __lt__(self, other: object) -> bool:
-        if isinstance(other, NumericTableWidgetItem):
-            return self.sort_value < other.sort_value
-        return super().__lt__(other)
+class _Cancelled(Exception):
+    pass
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(BASE_TITLE)
-        self.resize(1300, 760)
+        self.settings = QSettings(
+            QSettings.Format.IniFormat, QSettings.Scope.UserScope, APP_NAME, APP_NAME
+        )
+        theme.apply(self.settings.value("theme") or theme.system_theme_name())
+        self.setWindowIcon(QIcon(theme.logo(64)))
+        self.resize(1360, 820)
+        self.setAcceptDrops(True)
 
         self.model = PcapModel()
         self.current_index: int | None = None
-        self.layer_rows = []
-        # What each payload editor showed right after loading, to tell
-        # whether the user changed it (see _is_edited).
-        self._loaded_content: dict[QWidget, object] = {}
-        self.dirty = False
+        self.dirty = False  # the editor holds edits not applied yet
+        self._undo: list[tuple[str, list]] = []
+        self._redo: list[tuple[str, list]] = []
+        self._saved_records: list = self.model.records
+        self._save_path: str | None = None
+        self._needle = ""
+        self._chip = ""  # protocol being shown, "edited", or "" for all
+        self._shown_chips: list | None = None
 
         self._build_ui()
-        self._build_toolbar()
-        self._set_editor_enabled(False)
-        self.editor_panel.setVisible(False)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(PREVIEW_DELAY_MS)
+        self._preview_timer.timeout.connect(self._refresh_pending)
+        self._refresh_icons()
+        self._refresh_recent()
+        self._refresh_state()
+
+        geometry = self.settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
 
     # ------------------------------------------------------------------
-    # UI construction
+    # Construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.setCentralWidget(self.splitter)
-
-        list_panel = QWidget()
-        list_layout = QVBoxLayout(list_panel)
-        list_layout.setContentsMargins(0, 0, 0, 0)
-
-        filter_row = QHBoxLayout()
-        filter_row.addWidget(QLabel("Filter:"))
-        self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText(
-            "Search packets - IP, port, protocol, SIP/SDP/XML content, RTP fields..."
-        )
-        self.filter_edit.returnPressed.connect(self._apply_filter)
-        filter_row.addWidget(self.filter_edit)
-        clear_filter_btn = QPushButton("Clear")
-        clear_filter_btn.clicked.connect(self._clear_filter)
-        filter_row.addWidget(clear_filter_btn)
-        list_layout.addLayout(filter_row)
-
-        self.packet_table = QTableWidget(0, len(COLUMN_DEFS))
-        self.packet_table.setHorizontalHeaderLabels([c[1] for c in COLUMN_DEFS])
-        self.packet_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.packet_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.packet_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.packet_table.setSortingEnabled(True)
-
-        header = self.packet_table.horizontalHeader()
-        header.setSectionResizeMode(len(COLUMN_DEFS) - 1, QHeaderView.ResizeMode.Stretch)
-        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        header.customContextMenuRequested.connect(self._show_column_menu)
-
-        for col, (_key, _label, default_visible, _kind) in enumerate(COLUMN_DEFS):
-            self.packet_table.setColumnHidden(col, not default_visible)
-
-        # Qt's header defaults to a Descending sort indicator on column 0
-        # before any column is clicked, which would show packets in
-        # reverse order by default - force ascending-by-# instead.
-        header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
-
-        self.packet_table.itemSelectionChanged.connect(self._on_row_selected)
-        self.packet_table.cellDoubleClicked.connect(self._on_row_double_clicked)
-        list_layout.addWidget(self.packet_table)
-
-        self.splitter.addWidget(list_panel)
-
-        editor = QWidget()
-        editor_layout = QVBoxLayout(editor)
-
-        editor_header_row = QHBoxLayout()
-        editor_header_row.addWidget(QLabel("Packet Editor"))
-        editor_header_row.addStretch()
-        close_editor_btn = QPushButton("✕")
-        close_editor_btn.setFixedWidth(28)
-        close_editor_btn.setToolTip("Close panel (double-click any packet to reopen)")
-        close_editor_btn.clicked.connect(self._close_editor_panel)
-        editor_header_row.addWidget(close_editor_btn)
-        editor_layout.addLayout(editor_header_row)
-
-        self.tabs = QTabWidget()
-        editor_layout.addWidget(self.tabs)
-
-        self.layers_tab = self._build_layers_tab()
-        self.sip_tab = self._build_sip_tab()
-        self.rtp_tab = self._build_rtp_tab()
-        self.sdp_tab, self.sdp_table = self._build_sdp_table_widget()
-        self.xml_tab, self.xml_edit = self._build_xml_editor_widget()
-        self.raw_tab = self._build_raw_tab()
-
-        self.tabs.addTab(self.layers_tab, "Layers")
-        # SIP/RTP/SDP/XML/Raw tabs are added/removed dynamically per packet.
-
-        apply_row = QHBoxLayout()
-        self.apply_btn = QPushButton("Apply changes to packet")
-        self.apply_btn.clicked.connect(self._apply_editor_to_record)
-        apply_row.addStretch()
-        apply_row.addWidget(self.apply_btn)
-        editor_layout.addLayout(apply_row)
-
-        self.editor_panel = editor
-        self.splitter.addWidget(editor)
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 2)
-        self.splitter.setCollapsible(1, False)
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._build_top_bar())
+        self.pages = QStackedWidget()
+        self.welcome_page = self._build_welcome()
+        self.capture_page = self._build_capture_page()
+        self.pages.addWidget(self.welcome_page)
+        self.pages.addWidget(self.capture_page)
+        layout.addWidget(self.pages, 1)
+        self.setCentralWidget(root)
 
         self.status = self.statusBar()
+        self.status.setSizeGripEnabled(False)
+        self.counts_label = label()
+        self.status.addPermanentWidget(self.counts_label)
 
-    def _build_layers_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.addWidget(QLabel(
-            "L2-L4 header fields for this packet. \"Auto\" fields "
-            "(lengths/checksums) are recalculated on Apply unless unchecked."
-        ))
-        self.layer_table = QTableWidget(0, len(LAYER_COLUMNS))
-        self.layer_table.setHorizontalHeaderLabels(LAYER_COLUMNS)
-        self.layer_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
+        for keys, slot in (
+            ("Ctrl+F", self._focus_filter),
+            ("Ctrl+Return", self._apply_pending),
+            ("Ctrl+Enter", self._apply_pending),
+        ):
+            QShortcut(QKeySequence(keys), self, slot)
+
+    def _build_top_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 9, 12, 9)
+        row.setSpacing(4)
+        row.addWidget(picture(theme.logo(26)))
+        row.addSpacing(6)
+        row.addWidget(label(APP_NAME, "appName"))
+        row.addSpacing(18)
+
+        self._tool_buttons: list[tuple[QToolButton, str]] = []
+
+        def add(text, icon, tip, slot, shortcut=None, show_text=True) -> QAction:
+            action = QAction(text, self)
+            if shortcut is not None:
+                action.setShortcut(shortcut)
+                tip = f"{tip} ({action.shortcut().toString()})"
+            action.setToolTip(tip)
+            action.triggered.connect(lambda _checked=False: slot())
+            self.addAction(action)
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setIconSize(QSize(18, 18))
+            button.setAccessibleName(text)
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextBesideIcon if show_text
+                else Qt.ToolButtonStyle.ToolButtonIconOnly
+            )
+            row.addWidget(button)
+            self._tool_buttons.append((button, icon))
+            return action
+
+        std = QKeySequence.StandardKey
+        self.open_action = add("Open", "open", "Open a capture", self._open_pcap, std.Open)
+        self.save_action = add("Save", "save", "Save your edited copy", self._save,
+                               std.Save)
+        save_button = self._tool_buttons[-1][0]
+        save_menu = QMenu(save_button)
+        self.save_as_action = QAction("Save as…", self)
+        self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.save_as_action.triggered.connect(lambda: self._save_as())
+        self.save_filtered_action = QAction("Save only the filtered packets…", self)
+        self.save_filtered_action.triggered.connect(self._save_filtered)
+        self.addAction(self.save_as_action)
+        save_menu.addActions([self.save_as_action, self.save_filtered_action])
+        more = QToolButton()
+        more.setText("▾")
+        more.setToolTip("More ways to save")
+        more.setAccessibleName("More ways to save")
+        more.setMenu(save_menu)
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        row.addWidget(more)
+        row.addSpacing(12)
+        self.undo_action = add("Undo", "undo", "Undo", self.undo, std.Undo, show_text=False)
+        self.redo_action = add("Redo", "redo", "Redo", self.redo, std.Redo, show_text=False)
+        row.addStretch()
+        self.file_label = label(name="muted")
+        row.addWidget(self.file_label)
+        row.addSpacing(8)
+        self.theme_action = add(
+            "Switch theme", "sun", "Switch between light and dark", self._toggle_theme,
+            show_text=False,
         )
-        self.layer_table.itemChanged.connect(self._mark_dirty)
-        layout.addWidget(self.layer_table)
-        return widget
+        return bar
 
-    def _build_sip_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        self.drop_card = QFrame()
+        self.drop_card.setObjectName("card")
+        self.drop_card.setFixedWidth(500)
+        card = QVBoxLayout(self.drop_card)
+        card.setContentsMargins(40, 38, 40, 30)
+        card.setSpacing(10)
+        card.addWidget(picture(theme.logo(60)))
+        card.addSpacing(6)
+        card.addWidget(label("Open a capture to start editing", "hero", wrap=True))
+        card.addWidget(label(
+            "Drop a .pcap or .pcapng file here, or browse for one. "
+            "The original stays as it is until you choose to save over it.",
+            "muted", wrap=True,
+        ))
+        card.addSpacing(8)
+        browse = QPushButton("Browse files")
+        browse.setObjectName("primary")
+        browse.clicked.connect(self._open_pcap)
+        card.addWidget(browse, 0, Qt.AlignmentFlag.AlignLeft)
+        self.recent_box = QWidget()
+        self.recent_layout = QVBoxLayout(self.recent_box)
+        self.recent_layout.setContentsMargins(0, 14, 0, 0)
+        self.recent_layout.setSpacing(2)
+        card.addWidget(self.recent_box)
+        outer.addStretch(2)
+        outer.addWidget(self.drop_card, 0, Qt.AlignmentFlag.AlignHCenter)
+        outer.addStretch(3)
+        return page
 
-        start_line_row = QHBoxLayout()
-        start_line_row.addWidget(QLabel("Start line:"))
-        self.start_line_edit = QLineEdit()
-        self.start_line_edit.textEdited.connect(self._mark_dirty)
-        start_line_row.addWidget(self.start_line_edit)
-        layout.addLayout(start_line_row)
+    def _build_capture_page(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(12, 12, 12, 12)
 
-        layout.addWidget(QLabel("Headers:"))
-        self.header_table = QTableWidget(0, len(HEADER_COLUMNS))
-        self.header_table.setHorizontalHeaderLabels(HEADER_COLUMNS)
-        self.header_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
+        list_card = QFrame()
+        list_card.setObjectName("card")
+        list_card.setMinimumWidth(420)
+        list_layout = QVBoxLayout(list_card)
+        list_layout.setContentsMargins(1, 12, 1, 6)
+        list_layout.setSpacing(9)
+
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(14, 0, 14, 0)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(
+            "Find an address, port, Call-ID, header, SDP text… then press Enter"
         )
-        self.header_table.itemChanged.connect(self._mark_dirty)
-        layout.addWidget(self.header_table)
+        self.filter_edit.setAccessibleName("Filter packets")
+        self.search_icon = self.filter_edit.addAction(
+            QIcon(), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self.clear_filter_action = self.filter_edit.addAction(
+            QIcon(), QLineEdit.ActionPosition.TrailingPosition
+        )
+        self.clear_filter_action.setToolTip("Clear the filter (Esc)")
+        self.clear_filter_action.triggered.connect(self._clear_filter)
+        self.clear_filter_action.setVisible(False)
+        # Only on Enter: re-scanning on each keystroke is slow and jumpy.
+        self.filter_edit.returnPressed.connect(self._apply_filter)
+        QShortcut(QKeySequence("Esc"), self.filter_edit, self._clear_filter,
+                  context=Qt.ShortcutContext.WidgetShortcut)
+        search_row.addWidget(self.filter_edit)
+        list_layout.addLayout(search_row)
 
-        header_btn_row = QHBoxLayout()
-        add_header_btn = QPushButton("Add header")
-        add_header_btn.clicked.connect(self._add_header_row)
-        remove_header_btn = QPushButton("Remove selected")
-        remove_header_btn.clicked.connect(self._remove_header_row)
-        header_btn_row.addWidget(add_header_btn)
-        header_btn_row.addWidget(remove_header_btn)
-        header_btn_row.addStretch()
-        layout.addLayout(header_btn_row)
+        self.chip_row = QHBoxLayout()
+        self.chip_row.setContentsMargins(14, 0, 14, 0)
+        self.chip_row.setSpacing(6)
+        self.chip_group = QButtonGroup(self)
+        list_layout.addLayout(self.chip_row)
 
-        layout.addWidget(QLabel("Body (Content-Length is recalculated automatically):"))
-        self.sip_body_tabs = QTabWidget()
+        self.packet_table = PacketTable()
+        self.packet_table.selection_changed.connect(self._on_selection_changed)
+        self.packet_table.open_requested.connect(self._open_editor)
+        self.packet_table.menu_requested.connect(self._show_packet_menu)
+        QShortcut(QKeySequence("Delete"), self.packet_table, self._delete_selected,
+                  context=Qt.ShortcutContext.WidgetShortcut)
 
-        text_tab = QWidget()
-        text_layout = QVBoxLayout(text_tab)
-        self.body_edit = QPlainTextEdit()
-        self.body_edit.textChanged.connect(self._mark_dirty)
-        text_layout.addWidget(self.body_edit)
-        self.sip_body_tabs.addTab(text_tab, "Text")
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.addStretch()
+        empty_layout.addWidget(
+            label("No packets match this filter", "title"), 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        clear_btn = QPushButton("Show all packets")
+        clear_btn.clicked.connect(self._clear_filter)
+        empty_layout.addWidget(clear_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch()
+        self.list_stack = QStackedWidget()
+        self.list_stack.addWidget(self.packet_table)
+        self.list_stack.addWidget(empty)
+        list_layout.addWidget(self.list_stack, 1)
 
-        self.sip_sdp_tab, self.sip_sdp_table = self._build_sdp_table_widget()
-        self.sip_xml_tab, self.sip_xml_edit = self._build_xml_editor_widget()
-        # SDP Fields / XML sub-tabs are added/removed dynamically based on
-        # the body's Content-Type; the Text tab above is always the
-        # canonical source applied back to the packet.
+        self.editor = PacketEditor()
+        self.editor.edited.connect(self._on_edited)
+        self.editor.close_requested.connect(self._close_editor)
+        self.apply_bar = self.editor.apply_bar
+        self.apply_bar.options_changed.connect(self._refresh_pending)
+        self.apply_bar.apply_requested.connect(self._apply_pending)
+        self.apply_bar.discard_requested.connect(self._discard_pending)
 
-        layout.addWidget(self.sip_body_tabs)
-
-        return widget
-
-    def _build_sdp_table_widget(self) -> tuple[QWidget, QTableWidget]:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.addWidget(QLabel("SDP session description lines (type=value), in order."))
-
-        table = QTableWidget(0, len(SDP_COLUMNS))
-        table.setHorizontalHeaderLabels(SDP_COLUMNS)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        table.itemChanged.connect(self._mark_dirty)
-        layout.addWidget(table)
-
-        btn_row = QHBoxLayout()
-        add_btn = QPushButton("Add line")
-        add_btn.clicked.connect(lambda: self._add_table_row(table))
-        remove_btn = QPushButton("Remove selected")
-        remove_btn.clicked.connect(lambda: self._remove_table_rows(table))
-        btn_row.addWidget(add_btn)
-        btn_row.addWidget(remove_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-
-        return widget, table
-
-    def _build_xml_editor_widget(self) -> tuple[QWidget, QPlainTextEdit]:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.addWidget(QLabel("XML payload."))
-
-        edit = QPlainTextEdit()
-        edit.textChanged.connect(self._mark_dirty)
-        layout.addWidget(edit)
-
-        btn_row = QHBoxLayout()
-        pretty_btn = QPushButton("Validate / Pretty-print")
-        pretty_btn.clicked.connect(lambda: self._pretty_print_xml(edit))
-        btn_row.addStretch()
-        btn_row.addWidget(pretty_btn)
-        layout.addLayout(btn_row)
-
-        return widget, edit
-
-    def _build_rtp_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.addWidget(QLabel(
-            "RTP fixed header. CSRC list and header extensions are not "
-            "dissected and are kept as part of the media payload."
-        ))
-
-        self.rtp_edits: dict[str, QLineEdit] = {}
-        for name in RTP_FIELDS:
-            row = QHBoxLayout()
-            row.addWidget(QLabel(name.replace("_", " ").title() + ":"))
-            edit = QLineEdit()
-            edit.textEdited.connect(self._mark_dirty)
-            self.rtp_edits[name] = edit
-            row.addWidget(edit)
-            layout.addLayout(row)
-
-        self.rtp_media_label = QLabel("Media payload: 0 bytes (not shown/edited here)")
-        layout.addWidget(self.rtp_media_label)
-        layout.addStretch()
-        return widget
-
-    def _build_raw_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.addWidget(QLabel(
-            "Unrecognized payload, shown as Latin-1 text so every byte "
-            "value round-trips losslessly. Non-printable bytes may look odd."
-        ))
-        self.raw_edit = QPlainTextEdit()
-        self.raw_edit.textChanged.connect(self._mark_dirty)
-        layout.addWidget(self.raw_edit)
-        return widget
-
-    def _build_toolbar(self) -> None:
-        toolbar = QToolBar("Main")
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
-
-        open_action = QAction("Open PCAP...", self)
-        open_action.setShortcut(QKeySequence.StandardKey.Open)
-        open_action.triggered.connect(self._open_pcap)
-        toolbar.addAction(open_action)
-
-        save_action = QAction("Save As...", self)
-        save_action.setShortcut(QKeySequence.StandardKey.SaveAs)
-        save_action.triggered.connect(self._save_pcap_as)
-        toolbar.addAction(save_action)
-
-        bulk_edit_action = QAction("Bulk Edit...", self)
-        bulk_edit_action.triggered.connect(self._open_bulk_edit_dialog)
-        toolbar.addAction(bulk_edit_action)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(12)
+        self.splitter.addWidget(list_card)
+        self.splitter.addWidget(self.editor)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setChildrenCollapsible(False)
+        self.editor.clear()
+        self.editor.hide()  # opened by double-clicking a packet
+        outer.addWidget(self.splitter)
+        return page
 
     # ------------------------------------------------------------------
-    # File operations
+    # Theme
+    # ------------------------------------------------------------------
+    def _toggle_theme(self) -> None:
+        name = "light" if theme.current().name == "dark" else "dark"
+        self.settings.setValue("theme", name)
+        theme.apply(name)
+        self._refresh_icons()
+        self.editor.refresh_theme()
+        self._refresh_pending()
+        self.packet_table.viewport().update()
+
+    def _refresh_icons(self) -> None:
+        for button, name in self._tool_buttons:
+            if button.defaultAction() is self.theme_action:
+                name = "sun" if theme.current().name == "dark" else "moon"
+            button.defaultAction().setIcon(theme.icon(name))
+        self.search_icon.setIcon(theme.icon("search", theme.current().muted))
+        self.clear_filter_action.setIcon(theme.icon("close", theme.current().muted))
+
+    # ------------------------------------------------------------------
+    # Opening
     # ------------------------------------------------------------------
     def _open_pcap(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open PCAP", "", "PCAP files (*.pcap *.pcapng);;All files (*)"
-        )
-        if not path:
-            return
+        path, _ = QFileDialog.getOpenFileName(self, "Open a capture", "", PCAP_FILTER)
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path: str) -> bool:
+        if not self._confirm_leaving():
+            return False
 
         try:
-            self.model.load(path)
+            with self._progress("Opening capture", "Read {:,} packets…") as on_progress:
+                self.model.load(path, on_progress)
+        except _Cancelled:
+            self.status.showMessage("Opening was cancelled")
+            return False
         except Exception as exc:  # noqa: BLE001 - surface any parse error to the user
-            QMessageBox.critical(self, "Failed to open file", str(exc))
-            return
-
-        self.current_index = None
-        self._populate_packet_table()
-        self._set_editor_enabled(False)
-        self.setWindowTitle(f"{BASE_TITLE} — {os.path.basename(path)}")
-
-        if self.model.unrecognized_linktype_warning:
-            QMessageBox.warning(
-                self, "Some packets could not be parsed",
-                self.model.unrecognized_linktype_warning,
+            QMessageBox.critical(
+                self, "Can't open this file",
+                f"{os.path.basename(path)} couldn't be read as a packet capture.\n\n{exc}",
             )
-            self.status.showMessage(self.model.unrecognized_linktype_warning)
-        else:
-            self.status.showMessage(f"Loaded {len(self.model.records)} packets from {path}")
+            return False
 
-    def _save_pcap_as(self) -> None:
-        if not self.model.records:
-            QMessageBox.information(self, "Nothing to save", "Open a PCAP file first.")
-            return
+        self._undo.clear()
+        self._redo.clear()
+        self._saved_records = self.model.records
+        self._save_path = None
+        self._needle = self._chip = ""
+        self.filter_edit.clear()
+        self.current_index = None
+        self._set_clean()
+        self.editor.clear()
+        self.packet_table.set_records(self.model.records, reset=True)
+        self._run_filter()
+        self.pages.setCurrentWidget(self.capture_page)
+        self._remember_recent(path)
+        self._refresh_state()
+        self.packet_table.setFocus()
 
-        if self.dirty and self.current_index is not None:
-            if not self._apply_editor_to_record():
-                return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save PCAP As", "", "PCAP files (*.pcap);;All files (*)"
+        warning = self.model.unrecognized_linktype_warning
+        if warning:
+            QMessageBox.warning(self, "Some packets could not be parsed", warning)
+        self.status.showMessage(
+            warning or "Double-click a packet to edit it. Right-click for more options."
         )
-        if not path:
-            return
+        return True
+
+    @contextmanager
+    def _progress(self, title: str, message: str):
+        """A dialog that appears only if the work turns out to be slow.
+        Yields a function to call with the count so far, which raises
+        _Cancelled once the user cancels."""
+        dialog = QProgressDialog(message.format(0), "Cancel", 0, 0, self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumWidth(320)
+        dialog.reset()  # don't let it show itself before there's a need
+        started = time.monotonic()
+
+        def update(count: int) -> None:
+            if not dialog.isVisible() and time.monotonic() - started > 0.5:
+                dialog.show()
+            if dialog.isVisible():
+                dialog.setLabelText(message.format(count))
+                QApplication.processEvents()
+                if dialog.wasCanceled():
+                    raise _Cancelled
 
         try:
-            self.model.save(path)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Failed to save file", str(exc))
+            yield update
+        finally:
+            dialog.hide()
+            dialog.deleteLater()
+
+    def _recent(self) -> list[str]:
+        value = self.settings.value("recent") or []
+        return [value] if isinstance(value, str) else list(value)
+
+    def _remember_recent(self, path: str) -> None:
+        path = os.path.abspath(path)
+        recent = [path] + [p for p in self._recent() if p != path]
+        self.settings.setValue("recent", recent[:MAX_RECENT])
+        self._refresh_recent()
+
+    def _refresh_recent(self) -> None:
+        while self.recent_layout.count():
+            self.recent_layout.takeAt(0).widget().deleteLater()
+        paths = [p for p in self._recent() if os.path.exists(p)]
+        self.recent_box.setVisible(bool(paths))
+        if not paths:
             return
-
-        self.status.showMessage(f"Saved {len(self.model.records)} packets to {path}")
-
-    def _open_bulk_edit_dialog(self) -> None:
-        if not self.model.records:
-            QMessageBox.information(self, "Nothing to edit", "Open a PCAP file first.")
-            return
-
-        if self.dirty and self.current_index is not None:
-            if not self._apply_editor_to_record():
-                return
-
-        filter_active = bool(self.filter_edit.text().strip())
-        dialog = BulkEditDialog(self, filter_active, self._bulk_edit_target_records)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        records = self._bulk_edit_target_records(dialog.scope())
-        if not records:
-            QMessageBox.information(self, "No packets", "No packets matched the chosen scope.")
-            return
-
-        if dialog.target_type() == "sip_header":
-            header_name, old_value, new_value = dialog.sip_header_params()
-            if not header_name:
-                QMessageBox.warning(self, "Missing header name", "Enter a header name to change.")
-                return
-            changed = bulk_set_sip_header(records, header_name, old_value, new_value)
-        else:
-            layer_name, field_name, old_value, new_value = dialog.layer_field_params()
-            if not field_name:
-                QMessageBox.warning(self, "Missing field", "Choose a field to change.")
-                return
-            changed = bulk_set_layer_field(records, layer_name, field_name, old_value, new_value)
-
-        self._populate_packet_table()
-        if self.current_index is not None:
-            self._select_record_row(self.current_index)
-            self._reload_editor()
-
-        self.status.showMessage(f"Bulk edit changed {changed} packet(s)")
-        QMessageBox.information(self, "Bulk edit complete", f"Changed {changed} packet(s).")
-
-    def _bulk_edit_target_records(self, scope: str) -> list:
-        if scope == "filtered":
-            indices = [
-                self._record_index_at_row(row) for row in range(self.packet_table.rowCount())
-                if not self.packet_table.isRowHidden(row)
-            ]
-            return [self.model.records[i] for i in indices]
-        return list(self.model.records)
-
-    # ------------------------------------------------------------------
-    # Packet list
-    # ------------------------------------------------------------------
-    def _populate_packet_table(self) -> None:
-        # Column 0 always carries the record's stable identity (its
-        # position in model.records) in UserRole, since sorting/filtering
-        # mean a row's visual position no longer matches that index.
-        header = self.packet_table.horizontalHeader()
-        sort_section, sort_order = header.sortIndicatorSection(), header.sortIndicatorOrder()
-
-        self.packet_table.setSortingEnabled(False)
-        self.packet_table.setRowCount(len(self.model.records))
-        for row, record in enumerate(self.model.records):
-            summary = record.summary()
-            highlighted = record.has_sip or record.has_rtp or record.has_sdp or record.has_xml
-
-            for col, (key, _label, _default, kind) in enumerate(COLUMN_DEFS):
-                value = summary.get(key)
-                if key == "time":
-                    text = f"{value:.6f}"
-                else:
-                    text = "" if value is None else str(value)
-
-                if kind in ("int", "float"):
-                    sort_value = value if value is not None else float("-inf")
-                    item = NumericTableWidgetItem(text, sort_value)
-                else:
-                    item = QTableWidgetItem(text)
-                if col == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, record.index)
-                if highlighted:
-                    item.setForeground(Qt.GlobalColor.darkGreen)
-                self.packet_table.setItem(row, col, item)
-
-        self.packet_table.setSortingEnabled(True)
-        self.packet_table.sortByColumn(sort_section, sort_order)
-        self._apply_filter()
-
-    def _show_column_menu(self, pos) -> None:
-        menu = QMenu(self)
-        for col, (_key, label, _default, _kind) in enumerate(COLUMN_DEFS):
-            action = QAction(label, menu)
-            action.setCheckable(True)
-            action.setChecked(not self.packet_table.isColumnHidden(col))
-            action.toggled.connect(
-                lambda checked, c=col: self.packet_table.setColumnHidden(c, not checked)
+        self.recent_layout.addWidget(label("RECENT", "section"))
+        for path in paths:
+            button = QPushButton()
+            button.setObjectName("link")
+            button.setFixedHeight(34)
+            metrics = button.fontMetrics()
+            name = metrics.elidedText(
+                os.path.basename(path), Qt.TextElideMode.ElideMiddle, 390
             )
-            menu.addAction(action)
-        menu.exec(self.packet_table.horizontalHeader().mapToGlobal(pos))
+            button.setText(name.replace("&", "&&"))
+            button.setToolTip(path)
+            button.clicked.connect(lambda _checked, p=path: self.open_file(p))
+            self.recent_layout.addWidget(button)
+        # Explicit, as the card's wrapped text makes Qt underestimate its height.
+        self.recent_box.setFixedHeight(40 + 36 * len(paths))
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            event.acceptProposedAction()
+            set_state(self.drop_card, "dropping", True)
+
+    def dragLeaveEvent(self, _event) -> None:  # noqa: N802 - Qt override
+        set_state(self.drop_card, "dropping", False)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override
+        set_state(self.drop_card, "dropping", False)
+        path = event.mimeData().urls()[0].toLocalFile()
+        event.acceptProposedAction()
+        # Let the drop finish first, as opening may show a dialog.
+        QTimer.singleShot(0, lambda: self.open_file(path))
+
+    # ------------------------------------------------------------------
+    # Saving
+    # ------------------------------------------------------------------
+    @property
+    def has_unsaved_changes(self) -> bool:
+        return self.dirty or self.model.records is not self._saved_records
+
+    def _save(self) -> bool:
+        if self._save_path is None:
+            return self._save_as()
+        return self._settle() and self._write(self._save_path)
+
+    def _save_as(self) -> bool:
+        if not self.model.records or not self._settle():
+            return False
+        path = self._ask_save_path("Save capture as", "edited")
+        return bool(path) and self._write(path)
+
+    def _save_filtered(self) -> None:
+        if not self._settle():
+            return
+        path = self._ask_save_path("Save filtered packets as", "filtered")
+        if path:
+            self._write(path, self.packet_table.proxy.visible)
+
+    def _ask_save_path(self, title: str, suffix: str) -> str:
+        stem, _ext = os.path.splitext(self.model.path or "capture")
+        path, _ = QFileDialog.getSaveFileName(
+            self, title, self._save_path if suffix == "edited" and self._save_path
+            else f"{stem}_{suffix}.pcap", "PCAP files (*.pcap);;All files (*)",
+        )
+        if path and not os.path.splitext(path)[1]:
+            path += ".pcap"
+        return path
+
+    def _write(self, path: str, positions: set[int] | None = None) -> bool:
+        """Save everything, or a separate copy of just some positions."""
+        records = self.model.records
+        if positions is not None:
+            records = [records[p] for p in sorted(positions)]
+        try:
+            self.model.save(path, records)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Couldn't save", f"{path}\n\n{exc}")
+            return False
+        if positions is None:
+            self._save_path = path
+            self._saved_records = self.model.records
+            self._remember_recent(path)
+            self._refresh_state()
+        self.status.showMessage(f"Saved {len(records):,} packets to {path}")
+        return True
+
+    def _confirm_leaving(self) -> bool:
+        """Offer to save before the open capture goes away."""
+        if not self.has_unsaved_changes:
+            return True
+        button = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "Save your changes?", "This capture has edits you haven't saved.",
+            button.Save | button.Discard | button.Cancel, button.Save,
+        )
+        if answer == button.Save:
+            return self._save()
+        return answer == button.Discard
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if self._confirm_leaving():
+            self.settings.setValue("geometry", self.saveGeometry())
+            event.accept()
+        else:
+            event.ignore()
+
+    # ------------------------------------------------------------------
+    # Changing the capture, with undo
+    # ------------------------------------------------------------------
+    def _commit(self, records: list, description: str) -> None:
+        self._undo.append((description, self.model.records))
+        del self._undo[:-MAX_UNDO]
+        self._redo.clear()
+        self._show_records(records)
+
+    def undo(self) -> None:
+        if self.dirty:
+            # The edit in progress is the most recent thing to undo.
+            self._discard_pending()
+            self.status.showMessage("Discarded the edits you hadn't applied")
+            return
+        self._step(self._undo, self._redo, "Undid")
+
+    def redo(self) -> None:
+        if not self.dirty:
+            self._step(self._redo, self._undo, "Redid")
+
+    def _step(self, source: list, target: list, verb: str) -> None:
+        if not source:
+            return
+        description, records = source.pop()
+        target.append((description, self.model.records))
+        self._show_records(records)
+        self.status.showMessage(f"{verb}: {description}")
+
+    def _show_records(self, records: list) -> None:
+        """Switch to another version of the capture's records."""
+        old = self.model.records
+        current = None if self.current_index is None else old[self.current_index]
+        resized = len(records) != len(old)
+        self.model.records = records
+        self.packet_table.set_records(records)
+        self._set_clean()
+
+        if resized:
+            position = next((i for i, r in enumerate(records) if r is current), None)
+            if position is None and current is not None and records:
+                position = min(self.current_index, len(records) - 1)
+            self.current_index = position
+            self._run_filter()
+        if self.current_index is None:
+            self.editor.clear()
+        else:
+            self.editor.load(records[self.current_index], self.current_index)
+            if resized:
+                self.packet_table.highlight([self.current_index])
+        self._refresh_state()
+
+    def _target_positions(self, clicked: int | None = None) -> list[int]:
+        """The selection, or just the clicked packet if it's outside it."""
+        selected = self.packet_table.selected_positions()
+        return selected if clicked is None or clicked in selected else [clicked]
+
+    def _delete_selected(self, clicked: int | None = None) -> None:
+        gone = set(self._target_positions(clicked))
+        if not gone or not self._settle():
+            return
+        self._commit(
+            [r for i, r in enumerate(self.model.records) if i not in gone],
+            f"delete {_packets(len(gone))}",
+        )
+        self.status.showMessage(f"Deleted {_packets(len(gone))}. Ctrl+Z brings them back.")
+
+    def _duplicate_selected(self, clicked: int | None = None) -> None:
+        chosen = set(self._target_positions(clicked))
+        if not chosen or not self._settle():
+            return
+        records = []
+        for i, record in enumerate(self.model.records):
+            records.append(record)
+            if i in chosen:
+                records.append(copy.deepcopy(record))
+        self._commit(records, f"duplicate {_packets(len(chosen))}")
+        self.status.showMessage(f"Duplicated {_packets(len(chosen))}")
+
+    def _revert_selected(self, clicked: int | None = None) -> None:
+        records = list(self.model.records)
+        chosen = [
+            p for p in self._target_positions(clicked)
+            if self.packet_table.source.summary(p)["modified"]
+        ]
+        if not chosen:
+            return
+        if self.current_index in chosen:
+            self._discard_pending()
+        elif not self._settle():
+            return
+        records = list(self.model.records)
+        for p in chosen:
+            records[p] = records[p].reverted()
+        self._commit(records, f"revert {_packets(len(chosen))}")
+        self.status.showMessage(f"Reverted {_packets(len(chosen))} to what was captured")
+
+    # ------------------------------------------------------------------
+    # The edit in progress
+    # ------------------------------------------------------------------
+    def _on_edited(self) -> None:
+        self.dirty = True
+        self._preview_timer.start()
+
+    def _set_clean(self) -> None:
+        self.dirty = False
+        self._preview_timer.stop()
+        self.apply_bar.show_pending([], 0)
+
+    def _edited_record(self):
+        """A copy of the current record with the editor's contents, plus
+        what changed. Raises an exception if a value is invalid."""
+        before = self.model.records[self.current_index]
+        after = copy.deepcopy(before)
+        self.editor.write_to(after)
+        after.apply_edits()
+        after.encode()  # some invalid values only fail here
+        return after, diff_records(before, after)
+
+    def _scope_positions(self) -> list[int]:
+        scope = self.apply_bar.scope()
+        if scope == SCOPE_ALL:
+            return list(range(len(self.model.records)))
+        if scope == SCOPE_FILTERED:
+            return sorted(self.packet_table.proxy.visible or ())
+        if scope == SCOPE_SELECTED:
+            return self.packet_table.selected_positions()
+        return [self.current_index]
+
+    def _refresh_pending(self) -> None:
+        """Update the preview of what applying would do."""
+        self._preview_timer.stop()
+        if self.current_index is None or not self.dirty:
+            self.apply_bar.show_pending([], 0)
+            return
+        try:
+            _after, changes = self._edited_record()
+        except Exception as exc:  # noqa: BLE001 - scapy raises many types
+            self.apply_bar.show_pending([], 0, error=str(exc))
+            self._refresh_state()
+            return
+        self.dirty = bool(changes)
+        options = self.apply_bar.options()
+        count = sum(
+            1 for p in self._scope_positions()
+            if p == self.current_index or would_change(self.model.records[p], changes, options)
+        ) if changes else 0
+        self.apply_bar.show_pending(changes, count)
+        if self.apply_bar.options() != options:
+            # Which options apply depends on the changes just shown.
+            self._refresh_pending()
+            return
+        self._refresh_state()
+
+    def _apply_pending(self, scope: str | None = None) -> bool:
+        """Apply the edit to the chosen packets. Returns False, changing
+        nothing, if the edit isn't valid."""
+        if self.current_index is None:
+            return True
+        if not self.dirty:
+            return True
+        self._refresh_pending()  # the preview may lag behind the last keystroke
+        if not self.dirty:
+            return True
+        try:
+            after, changes = self._edited_record()
+            positions = [self.current_index] if scope == SCOPE_THIS else self._scope_positions()
+            options = self.apply_bar.options()
+            records = list(self.model.records)
+            changed = 0
+            with self._progress("Applying your edit", "Checked {:,} packets…") as on_progress:
+                for i, p in enumerate(positions):
+                    new = after if p == self.current_index else apply_changes(
+                        records[p], changes, options
+                    )
+                    if new is not None:
+                        records[p] = new
+                        changed += 1
+                    if i % 100 == 99:
+                        on_progress(i + 1)
+        except _Cancelled:
+            self.status.showMessage("Cancelled. No packets were changed.")
+            return False
+        except Exception as exc:  # noqa: BLE001 - scapy raises many types
+            self.apply_bar.show_pending([], 0, error=str(exc))
+            return False
+
+        if not changed:
+            return False
+        what = changes[0].label if len(changes) == 1 else f"{len(changes)} edits"
+        self._commit(records, f"{what} on {_packets(changed)}")
+        self.status.showMessage(f"Changed {_packets(changed)}. Ctrl+Z to undo.")
+        return True
+
+    def _settle(self) -> bool:
+        """Apply the edit in progress to its own packet before moving on,
+        so nothing typed is lost. Returns False if it can't be."""
+        if self._apply_pending(SCOPE_THIS):
+            return True
+        self.editor.show()
+        self.status.showMessage("Fix or discard the highlighted edit first")
+        return False
+
+    def _discard_pending(self) -> None:
+        self._set_clean()
+        if self.current_index is not None:
+            self.editor.load(self.model.records[self.current_index], self.current_index)
+        self._refresh_state()
+
+    # ------------------------------------------------------------------
+    # Selection and filtering
+    # ------------------------------------------------------------------
+    def _on_selection_changed(self) -> None:
+        selected = self.packet_table.selected_positions()
+        # Extending the selection keeps the editor where it is, so you can
+        # pick more packets for the edit you're in the middle of.
+        if selected and self.current_index not in selected:
+            self._go_to(selected[0])
+        self._refresh_scopes()
+        if self.dirty:
+            self._preview_timer.start()
+
+    def _go_to(self, position: int) -> None:
+        if not self._settle():
+            self.packet_table.highlight([self.current_index])
+            return
+        self.current_index = position
+        self.editor.load(self.model.records[position], position)
+
+    def _open_editor(self, position: int) -> None:
+        if self.current_index != position:
+            self._go_to(position)
+        if not self.editor.isVisible():
+            self.editor.show()
+            total = self.splitter.width()
+            self.splitter.setSizes([int(total * 0.56), int(total * 0.44)])
+
+    def _close_editor(self) -> None:
+        if self._settle():
+            self.editor.hide()
+
+    def _focus_filter(self) -> None:
+        self.filter_edit.setFocus()
+        self.filter_edit.selectAll()
 
     def _apply_filter(self) -> None:
-        needle = self.filter_edit.text().strip().lower()
-        for row in range(self.packet_table.rowCount()):
-            if not needle:
-                self.packet_table.setRowHidden(row, False)
-                continue
-
-            record = self.model.records[self._record_index_at_row(row)]
-            column_text = " ".join(
-                self.packet_table.item(row, col).text().lower()
-                for col in range(self.packet_table.columnCount())
-            )
-            matches = needle in column_text or needle in record.searchable_text()
-            self.packet_table.setRowHidden(row, not matches)
+        self._needle = self.filter_edit.text().strip().lower()
+        self._run_filter()
 
     def _clear_filter(self) -> None:
         self.filter_edit.clear()
+        self._needle = self._chip = ""
+        self._run_filter()
+
+    def _filter_by(self, text: str) -> None:
+        self.filter_edit.setText(text)
+        self._chip = ""
         self._apply_filter()
 
-    def _record_index_at_row(self, row: int) -> int:
-        return self.packet_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+    def _set_chip(self, chip: str) -> None:
+        self._chip = chip
+        self._run_filter()
 
-    def _visual_row_for_index(self, record_index: int) -> int | None:
-        for row in range(self.packet_table.rowCount()):
-            if self._record_index_at_row(row) == record_index:
-                return row
-        return None
-
-    def _on_row_selected(self) -> None:
-        rows = self.packet_table.selectionModel().selectedRows()
-        if not rows:
-            return
-
-        # Resolve this first: applying repopulates (and may re-sort) the table.
-        record_index = self._record_index_at_row(rows[0].row())
-        if self.dirty and self.current_index is not None:
-            self._apply_editor_to_record()
-            self._select_record_row(record_index)
-
-        self.current_index = record_index
-        self._load_editor(self.model.records[record_index])
-        self._set_editor_enabled(True)
-        self.status.showMessage(f"Editing packet {record_index}")
-
-    def _select_record_row(self, record_index: int) -> None:
-        """Highlight a record's row without treating it as the user
-        selecting a different packet."""
-        visual_row = self._visual_row_for_index(record_index)
-        if visual_row is None:
-            return
-        self.packet_table.blockSignals(True)
-        self.packet_table.selectRow(visual_row)
-        self.packet_table.blockSignals(False)
-
-    def _load_editor(self, record) -> None:
-        self._load_layers_tab(record)
-        self._configure_payload_tabs(record)
-        self.dirty = False
-
-    def _reload_editor(self) -> None:
-        """Refresh the editor from the current record, keeping the open
-        tabs. Needed after any change to the record, since later edits are
-        detected by comparing against what was loaded."""
-        tab, body_tab = self.tabs.currentWidget(), self.sip_body_tabs.currentWidget()
-        self._load_editor(self.model.records[self.current_index])
-        for tabs, widget in ((self.tabs, tab), (self.sip_body_tabs, body_tab)):
-            if tabs.indexOf(widget) != -1:
-                tabs.setCurrentWidget(widget)
-
-    def _on_row_double_clicked(self, row: int, _column: int) -> None:
-        """Guarantee the editor panel is visible and showing this packet,
-        even if it was explicitly closed or the splitter was dragged down
-        to a sliver - double-clicking a row is the escape hatch to get it
-        back either way."""
-        self.packet_table.selectRow(row)
-        if not self.editor_panel.isVisible():
-            self.editor_panel.setVisible(True)
-        sizes = self.splitter.sizes()
-        if len(sizes) == 2 and sizes[1] < 100:
-            total = sum(sizes) or self.splitter.width() or 1300
-            self.splitter.setSizes([int(total * 3 / 5), int(total * 2 / 5)])
-
-    def _close_editor_panel(self) -> None:
-        self.editor_panel.setVisible(False)
-
-    # ------------------------------------------------------------------
-    # Layers tab (generic L2-L4 fields, always available)
-    # ------------------------------------------------------------------
-    def _load_layers_tab(self, record) -> None:
-        self.layer_table.blockSignals(True)
-        self.layer_rows = field_rows(record.packet)
-        self.layer_table.setRowCount(len(self.layer_rows))
-
-        for row, frow in enumerate(self.layer_rows):
-            self.layer_table.setItem(row, 0, QTableWidgetItem(frow.layer_name))
-            name_item = QTableWidgetItem(frow.field_name)
-            name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.layer_table.setItem(row, 1, name_item)
-            self.layer_table.setItem(row, 2, QTableWidgetItem(frow.value))
-
-            auto_item = QTableWidgetItem()
-            if frow.is_computed:
-                is_manual = (frow.layer_name, frow.field_name) in record.manual_fields
-                auto_item.setFlags(
-                    Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+    def _run_filter(self) -> None:
+        table = self.packet_table
+        visible = None
+        if self._needle or self._chip:
+            visible = {
+                p for p, record in enumerate(self.model.records)
+                if self._chip_matches(p) and (
+                    not self._needle or self._needle in self._row_text(p)
+                    or self._needle in record.searchable_text()
                 )
-                auto_item.setCheckState(
-                    Qt.CheckState.Unchecked if is_manual else Qt.CheckState.Checked
-                )
-            else:
-                auto_item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.layer_table.setItem(row, 3, auto_item)
+            }
+        table.set_visible_positions(visible)
+        # The edited packet stays open even if the filter hides it.
+        if self.current_index is not None:
+            table.highlight([self.current_index])
+        self.list_stack.setCurrentIndex(1 if visible is not None and not visible else 0)
+        self.clear_filter_action.setVisible(visible is not None)
+        self._refresh_state()
+        if self.dirty:
+            self._refresh_pending()
 
-        self.layer_table.blockSignals(False)
+    def _row_text(self, position: int) -> str:
+        source = self.packet_table.source
+        summary = source.summary(position)
+        return " ".join(source.text(position, key) for key in summary if key != "modified").lower()
 
-    def _apply_layers_tab(self, record) -> None:
-        for row, frow in enumerate(self.layer_rows):
-            value_item = self.layer_table.item(row, 2)
-            auto_item = self.layer_table.item(row, 3)
-            key = (frow.layer_name, frow.field_name)
+    def _chip_matches(self, position: int) -> bool:
+        if not self._chip:
+            return True
+        summary = self.packet_table.source.summary(position)
+        if self._chip == "edited":
+            return summary["modified"]
+        return summary["proto"].split("/")[0] == self._chip
 
-            if frow.is_computed:
-                if auto_item.checkState() == Qt.CheckState.Checked:
-                    record.manual_fields.discard(key)
-                    continue
-                record.manual_fields.add(key)
-            elif value_item.text() == frow.value:
-                # Unedited - leave it alone. Re-applying every displayed
-                # field on every Apply (not just the one actually changed)
-                # corrupts fields that don't round-trip through
-                # str()/parse_field_value() unchanged - e.g. IP.options is
-                # a list, displayed as "[]", but reapplying would set it
-                # to the literal 2-character string "[]", which gets
-                # encoded as extra header bytes. That desyncs the packet's
-                # real length from its length/IHL fields and shifts every
-                # field after it - the last edit reported this as a
-                # "length error" after just changing an IP address.
-                continue
+    def _refresh_chips(self) -> None:
+        counts: dict[str, int] = {}
+        for proto, n in self.packet_table.source.protocol_counts().items():
+            family = proto.split("/")[0]  # SIP and SIP/SDP together
+            counts[family] = counts.get(family, 0) + n
+        chips = [("", "All", len(self.model.records))]
+        chips += [(p, p, n) for p, n in sorted(counts.items(), key=lambda c: -c[1])[:MAX_CHIPS]]
+        edited = self.packet_table.source.modified_count
+        if edited or self._chip == "edited":
+            chips.append(("edited", "Edited", edited))
 
-            parsed = parse_field_value(value_item.text())
-            setattr(frow.layer, frow.field_name, parsed)
-
-    # ------------------------------------------------------------------
-    # Protocol-specific tabs
-    # ------------------------------------------------------------------
-    def _configure_payload_tabs(self, record) -> None:
-        for tab in (self.sip_tab, self.rtp_tab, self.sdp_tab, self.xml_tab, self.raw_tab):
-            idx = self.tabs.indexOf(tab)
-            if idx != -1:
-                self.tabs.removeTab(idx)
-
-        if record.has_sip:
-            self.tabs.addTab(self.sip_tab, "SIP")
-            self._load_sip_tab(record.sip)
-        elif record.has_rtp:
-            self.tabs.addTab(self.rtp_tab, "RTP")
-            self._load_rtp_tab(record)
-        elif record.has_sdp:
-            self.tabs.addTab(self.sdp_tab, "SDP")
-            self._load_sdp_table(self.sdp_table, record.sdp)
-        elif record.has_xml:
-            self.tabs.addTab(self.xml_tab, "XML")
-            self._load_text(self.xml_edit, record.xml)
-        elif record.packet.haslayer(Raw):
-            self.tabs.addTab(self.raw_tab, "Raw Payload")
-            self._load_raw_tab(record)
-
-    def _load_text(self, edit: QPlainTextEdit, text: str) -> None:
-        edit.blockSignals(True)
-        edit.setPlainText(text)
-        edit.blockSignals(False)
-        self._loaded_content[edit] = _editor_text(edit)
-
-    def _is_edited(self, editor: QWidget) -> bool:
-        if isinstance(editor, QTableWidget):
-            current = self._apply_sdp_table(editor)
-        else:
-            current = _editor_text(editor)
-        return current != self._loaded_content.get(editor)
-
-    def _load_sip_tab(self, sip: SipMessage) -> None:
-        self.header_table.blockSignals(True)
-        self.start_line_edit.blockSignals(True)
-
-        self.start_line_edit.setText(sip.start_line)
-        self.header_table.setRowCount(len(sip.headers))
-        for row, header in enumerate(sip.headers):
-            self.header_table.setItem(row, 0, QTableWidgetItem(header.name))
-            self.header_table.setItem(row, 1, QTableWidgetItem(header.value))
-        self._load_text(self.body_edit, sip.body.decode("utf-8", errors="replace"))
-
-        self.header_table.blockSignals(False)
-        self.start_line_edit.blockSignals(False)
-
-        for tab in (self.sip_sdp_tab, self.sip_xml_tab):
-            idx = self.sip_body_tabs.indexOf(tab)
-            if idx != -1:
-                self.sip_body_tabs.removeTab(idx)
-
-        content_type = sip.content_type()
-        if content_type in SDP_CONTENT_TYPES or (not content_type and looks_like_sdp(sip.body)):
-            sdp = SdpMessage.parse(sip.body) or SdpMessage(lines=[])
-            self._load_sdp_table(self.sip_sdp_table, sdp)
-            self.sip_body_tabs.addTab(self.sip_sdp_tab, "SDP Fields")
-        elif _is_xml_content_type(content_type) or (not content_type and looks_like_xml(sip.body)):
-            self._load_text(self.sip_xml_edit, sip.body.decode("utf-8", errors="replace"))
-            self.sip_body_tabs.addTab(self.sip_xml_tab, "XML")
-
-        self.sip_body_tabs.setCurrentIndex(0)
-
-    def _apply_sip_tab(self, record) -> None:
-        # The Text tab is the canonical body source, unless the user edited
-        # the structured SDP/XML view they're looking at. An unedited body
-        # keeps its original bytes, which the editors can't represent
-        # exactly (CRLFs, non-UTF-8 content).
-        body = record.sip.body
-        original_text = body.decode("utf-8", errors="replace")
-        current_sub_tab = self.sip_body_tabs.currentWidget()
-        if current_sub_tab is self.sip_sdp_tab and self._is_edited(self.sip_sdp_table):
-            body = self._apply_sdp_table(self.sip_sdp_table).serialize()
-        else:
-            edit = self.body_edit
-            if current_sub_tab is self.sip_xml_tab and self._is_edited(self.sip_xml_edit):
-                edit = self.sip_xml_edit
-            if self._is_edited(edit):
-                body = _restore_newlines(_editor_text(edit), original_text).encode("utf-8")
-
-        headers = []
-        for row in range(self.header_table.rowCount()):
-            name_item = self.header_table.item(row, 0)
-            value_item = self.header_table.item(row, 1)
-            if name_item is None or not name_item.text().strip():
-                continue
-            headers.append(SipHeader(
-                name=name_item.text().strip(),
-                value=value_item.text().strip() if value_item else "",
-            ))
-
-        record.sip.start_line = self.start_line_edit.text()
-        record.sip.headers = headers
-        record.sip.body = body
-
-    def _load_sdp_table(self, table: QTableWidget, sdp: SdpMessage) -> None:
-        table.blockSignals(True)
-        table.setRowCount(len(sdp.lines))
-        for row, line in enumerate(sdp.lines):
-            table.setItem(row, 0, QTableWidgetItem(line.type))
-            table.setItem(row, 1, QTableWidgetItem(line.value))
-        table.blockSignals(False)
-        self._loaded_content[table] = self._apply_sdp_table(table)
-
-    def _apply_sdp_table(self, table: QTableWidget) -> SdpMessage:
-        lines = []
-        for row in range(table.rowCount()):
-            type_item = table.item(row, 0)
-            value_item = table.item(row, 1)
-            if type_item is None or not type_item.text().strip():
-                continue
-            lines.append(SdpLine(
-                type=type_item.text().strip(),
-                value=value_item.text().strip() if value_item else "",
-            ))
-        return SdpMessage(lines=lines)
-
-    def _pretty_print_xml(self, edit: QPlainTextEdit) -> None:
-        try:
-            formatted = pretty_print(edit.toPlainText())
-        except ExpatError as exc:
-            QMessageBox.warning(self, "Invalid XML", f"Could not parse XML: {exc}")
+        if (chips, self._chip) == self._shown_chips:
             return
-        edit.setPlainText(formatted)
-        self._mark_dirty()
+        self._shown_chips = (chips, self._chip)
+        while self.chip_row.count():
+            widget = self.chip_row.takeAt(0).widget()
+            if widget is not None:
+                self.chip_group.removeButton(widget)
+                widget.hide()
+                widget.deleteLater()
+        for key, text, count in chips:
+            button = QPushButton(f"{text}  {count:,}")
+            button.setObjectName("chip")
+            button.setCheckable(True)
+            button.setChecked(key == self._chip)
+            button.clicked.connect(lambda _checked, k=key: self._set_chip(k))
+            self.chip_group.addButton(button)
+            self.chip_row.addWidget(button)
+        self.chip_row.addStretch()
 
-    def _load_rtp_tab(self, record) -> None:
-        for name in RTP_FIELDS:
-            self.rtp_edits[name].blockSignals(True)
-            value = getattr(record.rtp, name)
-            if name == "ssrc":
-                self.rtp_edits[name].setText(f"0x{value:08x}")
-            else:
-                self.rtp_edits[name].setText(str(value))
-            self.rtp_edits[name].blockSignals(False)
-        self.rtp_media_label.setText(
-            f"Media payload: {len(record.rtp_media)} bytes (not shown/edited here)"
+    def _show_packet_menu(self, position: int, key: str, where) -> None:
+        targets = self._target_positions(position)
+        source = self.packet_table.source
+        menu = QMenu(self)
+
+        def add(text, slot, icon=None, enabled=True):
+            action = menu.addAction(text)
+            if icon:
+                action.setIcon(theme.icon(icon))
+            action.setEnabled(enabled)
+            action.triggered.connect(lambda: slot())
+
+        add("Edit", lambda: self._open_editor(position), "edit")
+        menu.addSeparator()
+        record = self.model.records[position]
+        call_id = record.sip.get("Call-ID") or record.sip.get("i") if record.has_sip else None
+        if call_id:
+            add("Show only this call", lambda: self._filter_by(call_id), "filter")
+        value = source.text(position, key)
+        if key in ("src", "dst", "src_port", "dst_port") and value:
+            add(f"Show only packets with {value}", lambda: self._filter_by(value), "filter")
+        if not menu.actions()[-1].isSeparator():
+            menu.addSeparator()
+        many = f" {len(targets):,} packets" if len(targets) > 1 else ""
+        add(f"Duplicate{many}", lambda: self._duplicate_selected(position), "copy")
+        add(f"Revert{many} to captured", lambda: self._revert_selected(position), "revert",
+            any(source.summary(p)["modified"] for p in targets))
+        add(f"Delete{many}", lambda: self._delete_selected(position), "trash")
+        menu.exec(where)
+
+    # ------------------------------------------------------------------
+    # Keeping the chrome in sync
+    # ------------------------------------------------------------------
+    def _refresh_scopes(self) -> None:
+        visible = self.packet_table.proxy.visible
+        self.apply_bar.set_scope_counts(
+            len(self.packet_table.selected_positions()),
+            None if visible is None else len(visible), len(self.model.records),
         )
 
-    def _apply_rtp_tab(self, record) -> None:
-        for name in RTP_FIELDS:
-            text = self.rtp_edits[name].text().strip()
-            setattr(record.rtp, name, int(text, 0))
+    def _refresh_state(self) -> None:
+        records, table = self.model.records, self.packet_table
+        self._refresh_chips()
+        self._refresh_scopes()
+        self.save_action.setEnabled(bool(records))
+        self.save_as_action.setEnabled(bool(records))
+        self.save_filtered_action.setEnabled(bool(table.proxy.visible))
+        self.undo_action.setEnabled(bool(self._undo) or self.dirty)
+        self.redo_action.setEnabled(bool(self._redo) and not self.dirty)
+        undo_tip = "discard current edits" if self.dirty else self._undo[-1][0] if self._undo else ""
+        self.undo_action.setToolTip(f"Undo {undo_tip}".strip() + " (Ctrl+Z)")
+        redo_tip = self._redo[-1][0] if self._redo else ""
+        self.redo_action.setToolTip(
+            f"Redo {redo_tip}".strip() + f" ({self.redo_action.shortcut().toString()})"
+        )
 
-    def _load_raw_tab(self, record) -> None:
-        payload = bytes(record.packet[Raw].load)
-        self._load_text(self.raw_edit, payload.decode("latin-1"))
+        path = self._save_path or self.model.path
+        name = os.path.basename(path) if path else ""
+        unsaved = self.has_unsaved_changes
+        title = f"{BASE_TITLE} — {name}" if name else BASE_TITLE
+        self.setWindowTitle(f"● {title}" if unsaved else title)
+        self.file_label.setText(self.file_label.fontMetrics().elidedText(
+            f"{name}{' · unsaved changes' if unsaved else ''}",
+            Qt.TextElideMode.ElideMiddle, 420,
+        ))
+        self.file_label.setToolTip(path or "")
 
-    def _apply_raw_tab(self, record) -> None:
-        if not self._is_edited(self.raw_edit):
-            return
-        original = bytes(record.packet[Raw].load).decode("latin-1")
-        text = _restore_newlines(_editor_text(self.raw_edit), original)
-        record.packet[Raw].load = text.encode("latin-1")
+        parts = []
+        if path:
+            shown = table.row_count()
+            parts.append(_packets(len(records)))
+            if shown != len(records):
+                parts.append(f"{shown:,} shown")
+            if table.source.modified_count:
+                parts.append(f"{table.source.modified_count:,} edited")
+        self.counts_label.setText("   ·   ".join(parts))
 
-    # ------------------------------------------------------------------
-    # Apply / dirty tracking
-    # ------------------------------------------------------------------
-    def _apply_editor_to_record(self) -> bool:
-        """Apply the editor to the current packet. An invalid value (e.g.
-        a half-typed IP address) leaves the packet as it was and returns
-        False - an exception escaping a Qt slot would abort the app."""
-        if self.current_index is None:
-            return False
 
-        record = self.model.records[self.current_index]
-        backup = copy.deepcopy(record)
-        try:
-            self._write_editor_to(record)
-            bytes(record.packet)  # some bad values only fail when encoded
-        except Exception as exc:  # noqa: BLE001 - scapy raises many types
-            self.model.records[self.current_index] = backup
-            self._reload_editor()
-            QMessageBox.warning(
-                self, "Edits not applied",
-                f"Packet {self.current_index} was left unchanged because an "
-                f"edited value is not valid: {exc}",
-            )
-            return False
-
-        self._populate_packet_table()
-        self._select_record_row(self.current_index)
-        self._reload_editor()
-        self.status.showMessage(f"Applied edits to packet {self.current_index}")
-        return True
-
-    def _write_editor_to(self, record) -> None:
-        self._apply_layers_tab(record)
-        if record.has_sip:
-            self._apply_sip_tab(record)
-        elif record.has_rtp:
-            self._apply_rtp_tab(record)
-        elif record.has_sdp:
-            if self._is_edited(self.sdp_table):
-                record.sdp = self._apply_sdp_table(self.sdp_table)
-        elif record.has_xml:
-            if self._is_edited(self.xml_edit):
-                record.xml = _restore_newlines(_editor_text(self.xml_edit), record.xml)
-        elif record.packet.haslayer(Raw):
-            self._apply_raw_tab(record)
-
-        record.apply_edits()
-
-    def _add_header_row(self) -> None:
-        row = self.header_table.rowCount()
-        self.header_table.insertRow(row)
-        self.header_table.setItem(row, 0, QTableWidgetItem(""))
-        self.header_table.setItem(row, 1, QTableWidgetItem(""))
-        self._mark_dirty()
-
-    def _remove_header_row(self) -> None:
-        rows = sorted({idx.row() for idx in self.header_table.selectedIndexes()}, reverse=True)
-        for row in rows:
-            self.header_table.removeRow(row)
-        if rows:
-            self._mark_dirty()
-
-    def _add_table_row(self, table: QTableWidget) -> None:
-        row = table.rowCount()
-        table.insertRow(row)
-        table.setItem(row, 0, QTableWidgetItem(""))
-        table.setItem(row, 1, QTableWidgetItem(""))
-        self._mark_dirty()
-
-    def _remove_table_rows(self, table: QTableWidget) -> None:
-        rows = sorted({idx.row() for idx in table.selectedIndexes()}, reverse=True)
-        for row in rows:
-            table.removeRow(row)
-        if rows:
-            self._mark_dirty()
-
-    def _mark_dirty(self, *_args) -> None:
-        self.dirty = True
-
-    def _set_editor_enabled(self, enabled: bool) -> None:
-        self.tabs.setEnabled(enabled)
-        self.apply_btn.setEnabled(enabled)
-        if not enabled:
-            self.layer_table.setRowCount(0)
-            self.layer_rows = []
-            for tab in (self.sip_tab, self.rtp_tab, self.sdp_tab, self.xml_tab, self.raw_tab):
-                idx = self.tabs.indexOf(tab)
-                if idx != -1:
-                    self.tabs.removeTab(idx)
+def _packets(count: int) -> str:
+    return f"{count:,} packet{'' if count == 1 else 's'}"

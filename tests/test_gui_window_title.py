@@ -1,18 +1,11 @@
 from unittest.mock import patch
 
-import pytest
-from PyQt6.QtWidgets import QApplication
 from scapy.layers.inet import IP, UDP
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 from scapy.utils import wrpcap
 
 from packetbender.gui.main_window import BASE_TITLE, MainWindow
-
-
-@pytest.fixture(scope="module")
-def app():
-    return QApplication.instance() or QApplication([])
 
 
 def test_window_title_shows_opened_filename(app, tmp_path):

@@ -7,6 +7,8 @@
 #
 # The build itself still needs Python + a venv (one-time setup for
 # whoever is building it); this script creates one if missing.
+# Tools run as `python -m ...` because the scripts in .venv/bin stop working
+# if this folder is renamed.
 # Windows counterpart: build.ps1 - keep both in sync when changing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -19,11 +21,11 @@ if [ ! -x .venv/bin/python ]; then
     python3 -m venv .venv
 fi
 
-.venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q -r requirements.txt
-.venv/bin/pip install -q pyinstaller
+.venv/bin/python -m pip install -q --upgrade pip
+.venv/bin/python -m pip install -q -r requirements.txt
+.venv/bin/python -m pip install -q pyinstaller
 
-.venv/bin/pyinstaller packetbender.spec --noconfirm
+.venv/bin/python -m PyInstaller packetbender.spec --noconfirm
 
 echo
 echo "Build complete: dist/packetbender"

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 _LINE_SEP = b"\r\n"
 _BLANK_LINE = re.compile(rb"\r?\n\r?\n")
 # Long form and RFC 3261 compact form of the same header.
-_CONTENT_LENGTH_NAMES = ("content-length", "l")
+CONTENT_LENGTH_NAMES = ("content-length", "l")
 _KNOWN_METHODS = (
     b"INVITE", b"ACK", b"BYE", b"CANCEL", b"OPTIONS", b"REGISTER",
     b"PRACK", b"SUBSCRIBE", b"NOTIFY", b"PUBLISH", b"INFO", b"REFER",
@@ -81,7 +81,7 @@ class SipMessage:
     def _set_content_length(self, length: int) -> None:
         """Update the existing length header(s), in long or compact form,
         and only add one if the message has neither."""
-        existing = [h for h in self.headers if h.name.lower() in _CONTENT_LENGTH_NAMES]
+        existing = [h for h in self.headers if h.name.lower() in CONTENT_LENGTH_NAMES]
         for h in existing:
             h.value = str(length)
         if not existing:

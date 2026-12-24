@@ -18,7 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Syntax highlighting for the raw SIP body/header editor.
 - Dissection of RTP CSRC lists and header extensions (currently passed through as opaque payload).
 
+### Added
+- **Apply an edit to many packets from the packet editor.** Change any value, then choose this packet, the selected, the filtered or all packets. A live count shows how many will change. Edits can match the same value, matching text inside a value, or overwrite anything, and addresses and ports can be changed in both directions of a conversation at once. Works for layer fields, SIP start lines and headers, SDP/body lines, RTP fields and payloads.
+- Undo and redo for every change.
+- Duplicate, delete and revert-to-captured, from the packet list's right-click menu.
+- "Show only this call" and "Show only packets with this address/port".
+- Protocol filters with counts, and a filter for edited packets.
+- Light and dark themes, following the system setting until you choose one.
+- Start screen with recent files, drag and drop, and opening a file from the command line.
+- Save to the same file again with Ctrl+S, and save only the filtered packets.
+- A prompt before closing or opening another file with unsaved changes.
+- Progress with a cancel button when opening or editing large captures.
+
 ### Changed
+- Redesigned interface. Edited packets, and values not applied yet, are highlighted.
+- Packets are numbered from 1 and timed from the start of the capture, as in Wireshark. Hover over a time for the full date.
+- Values are validated as you type, with the reason shown next to the Apply button. Selecting another packet with an invalid edit keeps you on that packet instead of discarding the edit.
+- List-type fields such as IP options are read-only, since editing them as text corrupted packets.
+- ICMP checksums are recalculated like the others.
 - Saving now writes packets you didn't edit back byte-for-byte. Previously every packet had its lengths and checksums recalculated on save, edited or not.
 
 ### Fixed
@@ -28,7 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changing a Layers tab field back to its earlier value after applying was ignored.
 - After switching packets with unapplied edits, the list highlighted the previous packet instead of the one being edited.
 - Applying the editor after a Bulk Edit could undo the bulk change on the open packet.
-- An invalid value (e.g. an incomplete IP address) raised an uncaught error on Apply. The edit is now rejected with a message and the packet is left unchanged.
+- An invalid value (e.g. an incomplete IP address) raised an uncaught error on Apply, after a DNS lookup for it.
+- Edits made in the SIP body text were lost if the SDP tab was open when applying, and the other way round.
+
+### Removed
+- The separate Bulk Edit dialog, replaced by applying from the packet editor.
 
 ## [0.5.0] - 2026-08-04
 

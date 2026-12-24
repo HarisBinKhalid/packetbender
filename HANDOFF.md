@@ -40,11 +40,14 @@ packetbender/
     rtp_message.py         # Minimal RTP fixed-header dissector (scapy has NO built-in RTP layer)
     xml_message.py         # XML detect/validate/pretty-print (xml.dom.minidom)
     layer_fields.py         # Generic L2-L4 field introspection for ANY scapy packet
-    bulk_edit.py             # Apply one field change across every matching packet at once
+    edits.py                 # Diff an edited packet, replay the changes on others
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
   gui/
-    main_window.py            # Single QMainWindow: packet list + tabbed editor panel
-    bulk_edit_dialog.py        # Bulk Edit modal dialog
+    main_window.py            # Files, undo history, filtering, applying edits
+    packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
+    packet_editor.py            # Editor panel; loads and writes back one record
+    apply_bar.py                 # Pending changes, scope and match options, Apply
+    theme.py, widgets.py          # Stylesheet/icons; shared widgets
   app.py                       # QApplication entry point
 tests/                          # Mirrors core/ + a few GUI-level test files
 main.py                          # `python main.py` launcher (no install needed)
@@ -81,20 +84,27 @@ covers this.
 
 ### GUI structure
 
-One `QMainWindow`. Left: packet list (`QTableWidget`, sortable/filterable,
-columns toggle via header right-click). Right: tabbed editor panel, closed by
-default, opens via double-click on a row or reopens via double-click after
-being closed with the "✕" button. Tabs shown depend on what the selected
-packet is: Layers (always) + one of SIP/RTP/SDP/XML/Raw Payload depending on
-detection. The SIP tab nests SDP Fields / XML sub-tabs inside its Body
-section when `Content-Type` calls for it.
+**Records are never edited in place by the GUI.** Every change builds a new
+`model.records` list with changed copies swapped in, and `_commit()` puts the
+old list on the undo stack. "Unsaved" means `model.records` isn't the list
+that was last saved. Don't mutate a record that's in the list: it breaks undo.
 
-**Selection is not row-index based.** Once sorting/filtering exist, "visual
-row N" and "`model.records[N]`" are different things. Every row's column-0
-item carries the record's real index in `Qt.ItemDataRole.UserRole`
-(`_record_index_at_row` / `_visual_row_for_index` in `main_window.py`). If
-you add new code that touches `self.current_index` or reselects a row after
-mutating data, use those helpers — don't assume row position.
+**Applying to many packets**: `PacketEditor.write_to()` writes the editor into
+a copy of the current record, `diff_records()` compares the two, and
+`apply_changes()` replays the result on each record in scope. There is no
+separate bulk-edit path. A new kind of editable value needs a `Change`
+subclass in `edits.py`. All changes are planned before any is carried out, so
+swaps (A -> B with B -> A) work.
+
+**A packet is identified by its position in `model.records`**, never by table
+row. Convert with `PacketTable.position_at_row()` / `row_of()`.
+
+Selecting another packet applies a pending edit to its own packet only,
+whatever scope is chosen; an invalid edit blocks the switch. Filters aren't
+re-evaluated after an edit, so edited packets don't vanish from the list.
+
+`PacketRecord.encode()` remembers the built bytes because Scapy is slow
+(about 1 ms per packet). `apply_edits()` clears it.
 
 ## Bugs found and fixed (read before touching related code)
 
@@ -125,11 +135,10 @@ underlying traps are non-obvious and easy to reintroduce.
    as real header bytes — desyncing the header from its own length/IHL
    field and shifting everything after it. Symptom: editing just an IP
    address corrupted the packet, Wireshark reported a length error on
-   reopen. Fixed in `_apply_layers_tab` (`main_window.py`): only touch a
+   reopen. Fixed in `PacketEditor._write_layers`: only touch a
    field if its displayed text actually changed from what was loaded.
-   **Any new bulk/generic field-editing code must preserve this "only touch
-   what changed" discipline**, or must restrict itself to known-scalar
-   fields the way `bulk_edit.py`'s `SAFE_BULK_FIELDS` does.
+   **Any new field-editing code must preserve this "only touch what
+   changed" discipline.** Lists and other non-text values are read-only.
 
 5. **PyInstaller + Scapy**: Scapy loads its protocol layer modules dynamically
    at runtime, not via top-level imports PyInstaller's static analysis can
@@ -137,17 +146,14 @@ underlying traps are non-obvious and easy to reintroduce.
    packaged binary launches fine but silently fails to dissect almost
    everything. Already handled — just don't remove it.
 
-6. **Qt reentrancy in `BulkEditDialog`**: repopulating a `QComboBox` (`clear()`
-   + `addItems()`) fires `currentTextChanged` synchronously and reentrantly,
-   which crashed the whole process (native abort, not a catchable Python
-   exception) when that signal was wired to the live-preview updater. Fixed
-   by blocking signals during repopulation and updating the preview once,
-   explicitly, afterward. **Watch for this pattern anywhere a combo box
-   repopulate is wired to another live-updating signal.**
+6. **Qt reentrancy**: repopulating a widget fires its change signals
+   synchronously, which once crashed the process natively. The editor and
+   packet table use `_loading` / `_quiet` flags to ignore signals they cause
+   themselves.
 
 7. **Qt header default sort order is `Descending`**, not `Ascending`, before
    any column is clicked — an undocumented Qt quirk, confirmed by testing.
-   `main_window.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
+   `packet_table.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
    on startup to override it.
 
 ## Design decisions worth knowing (so you don't relitigate them)
@@ -156,20 +162,13 @@ underlying traps are non-obvious and easy to reintroduce.
   Scapy has no RTP layer at all, and RTP has no fixed signature to detect it
   by. False positives on arbitrary binary UDP payloads are possible and
   accepted as a tradeoff — documented in the RTP tab's own label text.
-- **Bulk edit only touches "safe" scalar fields** (`SAFE_BULK_FIELDS` in
-  `bulk_edit.py`) — addresses/ports/TTL, deliberately excluding
-  non-scalar fields like `IP.options`/flags for the same reason as bug #4
-  above. Don't widen this list without re-checking the round-trip safety of
-  whatever field you're adding.
 - **Filter bar only applies on Enter**, not on every keystroke — this was a
   direct user request (avoid re-scanning the list mid-word). Don't wire it
   back to `textChanged`.
-- **The Bulk Edit dialog has a live match-count preview** ("This will change
-  N packets") that recomputes on every relevant field change. This exists
-  specifically because the user reported "bulk edit only changed 1 packet"
-  and it couldn't be reproduced via the actual code path — the preview was
-  added so future instances of that class of confusion are visible
-  immediately rather than requiring a bug report to diagnose.
+- **Applying happens in the packet editor, not a popup** (direct user
+  request). The Apply button always shows how many packets will change.
+- **Addresses are validated before Scapy sees them.** Scapy treats an invalid
+  one as a hostname and blocks on a DNS lookup.
 - **CHANGELOG versioning became loose partway through**: early commits bump
   `__version__`/`pyproject.toml` per feature (0.1.0 → 0.4.0), but several
   recent fix/feature commits were folded into an ongoing "Unreleased"
@@ -181,11 +180,9 @@ underlying traps are non-obvious and easy to reintroduce.
 
 - `tests/` mirrors `core/` module-for-module, headless (no Qt event loop
   needed) — these are fast and should cover all business logic.
-- GUI tests (`test_gui_*.py`) construct a real `QApplication`/`MainWindow`
-  and exercise widget state directly (not through `dialog.exec()`, which
-  blocks — for dialogs, either call the underlying core function directly
-  after reading dialog widget state, or monkeypatch `.exec()` to auto-accept
-  with preset field values, per the pattern in `test_gui_bulk_edit.py`).
+- GUI tests construct a real `MainWindow` and drive its widgets directly.
+  `conftest.py` isolates settings, fails on unexpected dialogs, and deletes
+  windows after each test (leftovers make every later test slower).
 - A `$DISPLAY` is available in this environment so real `QApplication`
   instances work in tests without needing `QT_QPA_PLATFORM=offscreen`.
 - Run everything: `.venv/bin/python -m pytest -q` (venv already has

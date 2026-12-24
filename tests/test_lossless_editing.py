@@ -1,13 +1,11 @@
 """Edits must not be lost, and anything not edited must stay untouched."""
 
 import pytest
-from PyQt6.QtWidgets import QApplication
 from scapy.layers.inet import IP, UDP
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 from scapy.utils import RawPcapReader, wrpcap
 
-from packetbender.core.bulk_edit import bulk_set_sip_header
 from packetbender.core.pcap_model import PcapModel
 from packetbender.core.sip_message import SipMessage
 from packetbender.gui.main_window import MainWindow
@@ -41,16 +39,10 @@ def pcap(tmp_path):
     return path
 
 
-@pytest.fixture(scope="module")
-def app():
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def window(app, pcap):
     w = MainWindow()
-    w.model.load(pcap)
-    w._populate_packet_table()
+    w.open_file(pcap)
     return w
 
 
@@ -59,20 +51,8 @@ def _raw_packets(path):
         return [data for data, _meta in reader]
 
 
-def _layer_item(window, layer, name, col=2):
-    row = next(
-        i for i, r in enumerate(window.layer_rows)
-        if (r.layer_name, r.field_name) == (layer, name)
-    )
-    return window.layer_table.item(row, col)
-
-
 def _payload(window, index):
     return bytes(window.model.records[index].packet[Raw].load)
-
-
-def _selected_rows(window):
-    return [r.row() for r in window.packet_table.selectionModel().selectedRows()]
 
 
 # --- saving ---------------------------------------------------------------
@@ -89,7 +69,7 @@ def test_save_only_changes_the_edited_packet(pcap, tmp_path):
     out = str(tmp_path / "out.pcap")
     model = PcapModel()
     model.load(pcap)
-    bulk_set_sip_header(model.records, "Call-ID", "", "new-id")
+    model.records[0].sip.set("Call-ID", "new-id")
     model.save(out)
     before, after = _raw_packets(pcap), _raw_packets(out)
     assert b"Call-ID: new-id\r\n" in after[0]
@@ -121,81 +101,66 @@ def test_content_length_is_added_when_missing():
 def test_layer_edit_survives_switching_packets(window):
     window.packet_table.selectRow(0)
     assert not window.dirty
-    _layer_item(window, "IP", "src").setText("9.9.9.9")
+    window.editor.set_field("IP", "src", "9.9.9.9")
     window.packet_table.selectRow(2)
 
     assert window.model.records[0].packet[IP].src == "9.9.9.9"
     assert window.current_index == 2
-    assert _selected_rows(window) == [2]
+    assert window.packet_table.selected_positions() == [2]
     assert not window.dirty
 
 
 def test_applied_layer_edit_can_be_reverted(window):
     window.packet_table.selectRow(0)
     for src in ("9.9.9.9", "10.0.0.1"):
-        _layer_item(window, "IP", "src").setText(src)
-        window._apply_editor_to_record()
+        window.editor.set_field("IP", "src", src)
+        window._apply_pending()
         assert window.model.records[0].packet[IP].src == src
 
 
 @pytest.mark.parametrize("index", range(len(PAYLOADS)))
 def test_layer_edit_leaves_payload_bytes_alone(window, index):
     window.packet_table.selectRow(index)
-    _layer_item(window, "IP", "ttl").setText("5")
-    window._apply_editor_to_record()
+    window.editor.set_field("IP", "ttl", "5")
+    window._apply_pending()
     assert window.model.records[index].packet[IP].ttl == 5
     assert _payload(window, index) == PAYLOADS[index]
 
 
 def test_editing_sip_body_text_keeps_crlf(window):
     window.packet_table.selectRow(0)
-    window.body_edit.setPlainText(window.body_edit.toPlainText().replace("10.0.0.1", "7.7.7.7"))
-    window._apply_editor_to_record()
+    edit = window.editor.body_edit
+    edit.setPlainText(edit.toPlainText().replace("10.0.0.1", "7.7.7.7"))
+    window._apply_pending()
     expected = SDP.replace(b"10.0.0.1", b"7.7.7.7")
     assert _payload(window, 0).endswith(b"l: %d\r\n\r\n" % len(expected) + expected)
 
 
-def test_editing_sip_sdp_table_keeps_crlf_and_open_tab(window):
+@pytest.mark.parametrize("tab", ["sip_sdp_tab", "body_tab", "layers_tab"])
+def test_sdp_table_edit_applies_whichever_tab_is_open(window, tab):
+    editor = window.editor
     window.packet_table.selectRow(0)
-    window.tabs.setCurrentWidget(window.sip_tab)
-    window.sip_body_tabs.setCurrentWidget(window.sip_sdp_tab)
-    window.sip_sdp_table.item(2, 1).setText("call")
-    window._apply_editor_to_record()
+    editor.sip_sdp_table.item(2, 1).setText("call")
+    editor.tabs.setCurrentWidget(getattr(editor, tab))
+    window._apply_pending()
     assert _payload(window, 0).endswith(b"\r\n\r\n" + SDP.replace(b"s=-", b"s=call"))
-    assert window.tabs.currentWidget() is window.sip_tab
-    assert window.sip_body_tabs.currentWidget() is window.sip_sdp_tab
+    assert editor.tabs.currentWidget() is getattr(editor, tab)
 
 
-def test_bulk_edit_is_not_undone_by_a_stale_editor(window, monkeypatch):
-    from PyQt6.QtWidgets import QDialog, QMessageBox
-
-    from packetbender.gui import main_window as mw
-
-    def fake_exec(dialog):
-        dialog.header_name_edit.setText("Call-ID")
-        dialog.header_new_value_edit.setText("bulk-id")
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(mw.BulkEditDialog, "exec", fake_exec)
-    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+@pytest.mark.parametrize("field, text", [
+    ("ttl", "not a number"), ("ttl", "300"), ("src", "10.0.0."), ("version", "99"),
+])
+def test_invalid_edit_stays_put_and_changes_nothing(window, field, text):
     window.packet_table.selectRow(0)
-    window._open_bulk_edit_dialog()
-    window._apply_editor_to_record()
-    assert window.model.records[0].sip.get("Call-ID") == "bulk-id"
-
-
-def test_invalid_edit_is_rejected_without_changing_the_packet(window, monkeypatch, pcap, tmp_path):
-    from PyQt6.QtWidgets import QMessageBox
-
-    warnings = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a))
-    window.packet_table.selectRow(0)
-    _layer_item(window, "IP", "ttl").setText("not a number")
+    window.editor.set_field("IP", field, text)
     window.packet_table.selectRow(1)
 
-    assert len(warnings) == 1
+    assert window.current_index == 0
+    assert window.packet_table.selected_positions() == [0]
+    assert field in window.apply_bar.error.text()
+    assert not window.apply_bar.apply_btn.isEnabled()
+    assert not window.model.records[0].is_modified()
+
+    window._discard_pending()
+    window.packet_table.selectRow(1)
     assert window.current_index == 1
-    assert _selected_rows(window) == [1]
-    out = str(tmp_path / "out.pcap")
-    window.model.save(out)
-    assert _raw_packets(out) == _raw_packets(pcap)
