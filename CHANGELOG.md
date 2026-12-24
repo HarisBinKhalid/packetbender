@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Windows support**: `build.ps1`, a PowerShell counterpart to `build.sh`, builds a standalone `dist\packetbender.exe` via the same `packetbender.spec` PyInstaller spec used on Linux/macOS. No application code changes were needed — `packetbender/core` and `packetbender/gui` were already pure Python with no OS-specific paths; verified by running the full test suite (71 passed), the PyInstaller build, and the resulting executable on Windows 11. README now documents Windows-specific install/build steps (`.venv\Scripts\Activate.ps1`, `.\build.ps1`) alongside the existing Linux/macOS ones.
 - **Apply an edit to many packets from the packet editor.** Change any value, then choose this packet, the selected, the filtered or all packets. A live count shows how many will change. Edits can match the same value, matching text inside a value, or overwrite anything, and addresses and ports can be changed in both directions of a conversation at once. Works for layer fields, SIP start lines and headers, SDP/body lines, RTP fields and payloads.
+- **Filters**, in the style of Wireshark's: `ip.src == 10.0.0.1 and not rtp`, `sip.method == INVITE`, `sip.from contains alice`. Every SIP header in the capture can be used. Searching for plain text still works.
+- The filter bar suggests fields, comparisons and values from the capture as you type. It turns red and explains the problem when a filter is wrong, often with a one-click fix, and keeps showing the last good filter.
 - Undo and redo for every change.
 - Duplicate, delete and revert-to-captured, from the packet list's right-click menu.
 - "Show only this call" and "Show only packets with this address/port".
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI runs the tests and builds the executable on Windows as well as Linux.
 
 ### Changed
+- Values you can edit look like input boxes and open with a single click. Edits are checked as you type; Esc cancels. Values you can't edit are plain and marked with a lock, including `Content-Length`, which is always updated for you.
 - Redesigned interface. Edited packets, and values not applied yet, are highlighted.
 - Packets are numbered from 1 and timed from the start of the capture, as in Wireshark. Hover over a time for the full date.
 - Values are validated as you type, with the reason shown next to the Apply button. Selecting another packet with an invalid edit keeps you on that packet instead of discarding the edit.

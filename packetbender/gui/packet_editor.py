@@ -35,11 +35,11 @@ from scapy.packet import Raw
 from packetbender.core.edits import RTP_FIELDS
 from packetbender.core.layer_fields import editable_layers, field_rows, parse_field_text
 from packetbender.core.sdp_message import SdpLine, SdpMessage, looks_like_sdp
-from packetbender.core.sip_message import SipHeader, SipMessage
+from packetbender.core.sip_message import CONTENT_LENGTH_NAMES, SipHeader, SipMessage
 from packetbender.core.xml_message import looks_like_xml, pretty_print
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import ApplyBar
-from packetbender.gui.widgets import ORIGINAL_ROLE, EditedDelegate, label, set_state
+from packetbender.gui.widgets import AUTO_ROLE, ORIGINAL_ROLE, ValueDelegate, label, set_state
 
 LAYER_TITLES = {
     "Ether": "Ethernet", "IP": "IPv4", "Dot1Q": "VLAN (802.1Q)",
@@ -157,9 +157,12 @@ class PacketEditor(QFrame):
 
     def _build_layers_tab(self) -> QWidget:
         widget, layout = self._tab()
+        layout.addWidget(label("Click a boxed value to change it.", "muted"))
         self.layer_tree = QTreeWidget()
         self.layer_tree.setHeaderLabels(["Field", "Value", ""])
-        self.layer_tree.setItemDelegate(EditedDelegate(self.layer_tree))
+        self.layer_tree.setItemDelegate(ValueDelegate(self.layer_tree, (_VALUE,)))
+        self.layer_tree.itemEntered.connect(self._show_tree_cursor)
+        self.layer_tree.viewportEntered.connect(self.layer_tree.viewport().unsetCursor)
         self.layer_tree.setIndentation(14)
         self.layer_tree.setUniformRowHeights(True)
         # Only the value column is editable; see _edit_tree_value.
@@ -258,11 +261,16 @@ class PacketEditor(QFrame):
     def _table(self, columns: tuple[str, ...], first_width: int) -> QTableWidget:
         table = QTableWidget(0, len(columns))
         table.setHorizontalHeaderLabels(columns)
-        table.setItemDelegate(EditedDelegate(table))
+        table.setItemDelegate(ValueDelegate(table, (0, 1)))
+        table.itemEntered.connect(lambda item: self._show_cursor(
+            table, bool(item.flags() & Qt.ItemFlag.ItemIsEditable)
+        ))
+        table.viewportEntered.connect(table.viewport().unsetCursor)
+        table.itemClicked.connect(table.editItem)
         table.setShowGrid(False)
         table.setWordWrap(False)
         table.verticalHeader().hide()
-        table.verticalHeader().setDefaultSectionSize(32)
+        table.verticalHeader().setDefaultSectionSize(ValueDelegate.ROW_HEIGHT)
         header = table.horizontalHeader()
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -270,9 +278,7 @@ class PacketEditor(QFrame):
         table.setColumnWidth(0, first_width)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setEditTriggers(
-            QTableWidget.EditTrigger.DoubleClicked
-            | QTableWidget.EditTrigger.SelectedClicked
-            | QTableWidget.EditTrigger.EditKeyPressed
+            QTableWidget.EditTrigger.EditKeyPressed
             | QTableWidget.EditTrigger.AnyKeyPressed
         )
         table.itemChanged.connect(self._on_edit)
@@ -301,6 +307,7 @@ class PacketEditor(QFrame):
         color = theme.current().protocol_color(self.badge.text())
         r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
         self.badge.setStyleSheet(f"color: {color}; background: rgba({r}, {g}, {b}, 38);")
+        self._mute_field_names()
 
     # ------------------------------------------------------------------
     # Loading
@@ -369,18 +376,29 @@ class PacketEditor(QFrame):
             if row.is_editable:
                 flags |= Qt.ItemFlag.ItemIsEditable
             else:
-                item.setToolTip(_VALUE, "Structured value, shown for reference only")
+                item.setToolTip(_VALUE, "This value can't be edited as text")
             if row.is_computed:
                 flags |= Qt.ItemFlag.ItemIsUserCheckable
                 pinned = (row.layer_name, row.field_name) in record.manual_fields
                 item.setText(_INFO, "Auto")
+                item.setData(_VALUE, AUTO_ROLE, not pinned)
+                item.setToolTip(_VALUE, "Calculated for you. Type a value to set it yourself.")
                 item.setCheckState(
                     _INFO, Qt.CheckState.Unchecked if pinned else Qt.CheckState.Checked
                 )
                 item.setToolTip(_INFO, "Recalculated when you apply. Untick to set it yourself.")
             item.setFlags(flags)
             group.addChild(item)
+        self._mute_field_names()
         self.layer_tree.verticalScrollBar().setValue(scroll)
+
+    def _mute_field_names(self) -> None:
+        was_loading, self._loading = self._loading, True
+        for group in self._layer_items():
+            for i in range(group.childCount()):
+                for column in (_FIELD, _INFO):
+                    group.child(i).setForeground(column, theme.qcolor("muted"))
+        self._loading = was_loading
 
     def _layer_items(self) -> list[QTreeWidgetItem]:
         return [self.layer_tree.topLevelItem(i)
@@ -443,6 +461,11 @@ class PacketEditor(QFrame):
         self._loaded_content[self.start_line_edit] = sip.start_line
         set_state(self.start_line_edit, "edited", False)
         self._fill_table(self.header_table, [(h.name, h.value) for h in sip.headers])
+        for row, header in enumerate(sip.headers):
+            if header.name.lower() in CONTENT_LENGTH_NAMES:
+                for item in (self.header_table.item(row, c) for c in range(2)):
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    item.setToolTip("Updated for you when the body changes")
         body = sip.body.decode("utf-8", errors="replace")
         self._load_text(self.body_edit, body)
 
@@ -602,8 +625,22 @@ class PacketEditor(QFrame):
         self.edited.emit()
 
     def _edit_tree_value(self, item: QTreeWidgetItem, column: int) -> None:
-        if column == _VALUE and item.flags() & Qt.ItemFlag.ItemIsEditable:
+        # The name works as well as the value; the last column is a checkbox.
+        if column != _INFO and item.flags() & Qt.ItemFlag.ItemIsEditable:
             self.layer_tree.editItem(item, _VALUE)
+
+    def _show_tree_cursor(self, item: QTreeWidgetItem, column: int) -> None:
+        self._show_cursor(
+            self.layer_tree,
+            column != _INFO and bool(item.flags() & Qt.ItemFlag.ItemIsEditable),
+        )
+
+    @staticmethod
+    def _show_cursor(view, editable: bool) -> None:
+        if editable:
+            view.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+        else:
+            view.viewport().unsetCursor()
 
     def _on_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if self._loading:
@@ -614,6 +651,10 @@ class PacketEditor(QFrame):
                 and item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
             self._loading = True
             item.setCheckState(_INFO, Qt.CheckState.Unchecked)
+            self._loading = False
+        if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            self._loading = True
+            item.setData(_VALUE, AUTO_ROLE, item.checkState(_INFO) == Qt.CheckState.Checked)
             self._loading = False
         self.edited.emit()
 

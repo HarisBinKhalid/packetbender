@@ -29,6 +29,7 @@ class Theme:
     selection: str
     edited: str  # values changed but not applied yet
     danger: str
+    success: str
     protocols: dict
 
     def protocol_color(self, proto: str) -> str:
@@ -40,7 +41,7 @@ DARK = Theme(
     window="#11141a", surface="#181c24", raised="#222834", border="#2c3340",
     text="#e8ebf1", muted="#929bac",
     accent="#5b8cff", accent_hover="#7aa2ff", on_accent="#0b1020",
-    selection="#26365c", edited="#f5b84b", danger="#ff7b7b",
+    selection="#26365c", edited="#f5b84b", danger="#ff7b7b", success="#4fd1a5",
     protocols={
         "SIP": "#6ea8ff", "SIP/SDP": "#a993ff", "RTP": "#4fd1a5", "SDP": "#c792ea",
         "XML": "#f5a05b", "UDP": "#8fb3c9", "TCP": "#e08fb0", "ICMP": "#e5c76b",
@@ -53,7 +54,7 @@ LIGHT = Theme(
     window="#f3f5f9", surface="#ffffff", raised="#f0f3f8", border="#dce1ea",
     text="#1a2130", muted="#5f6b80",
     accent="#2f62e0", accent_hover="#2453c8", on_accent="#ffffff",
-    selection="#dce7ff", edited="#a85d00", danger="#c62f2f",
+    selection="#dce7ff", edited="#a85d00", danger="#c62f2f", success="#0b7a57",
     protocols={
         "SIP": "#1f5fd0", "SIP/SDP": "#6a45d1", "RTP": "#0b7a57", "SDP": "#8b36b5",
         "XML": "#ad5207", "UDP": "#45687e", "TCP": "#a83566", "ICMP": "#806100",
@@ -68,6 +69,10 @@ _current = DARK
 
 def current() -> Theme:
     return _current
+
+
+def qcolor(name: str) -> QColor:
+    return QColor(getattr(_current, name))
 
 
 def system_theme_name() -> str:
@@ -187,6 +192,15 @@ def _stylesheet(t: Theme) -> str:
     }}
     QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border-color: {t.accent}; }}
     QLineEdit[edited="true"], QPlainTextEdit[edited="true"] {{ border-color: {t.edited}; }}
+    QLineEdit[valid="true"] {{ border-color: {t.success}; }}
+    QLineEdit[unfinished="true"] {{ border-color: {t.edited}; }}
+    QLineEdit[invalid="true"] {{
+        border: 2px solid {t.danger}; padding: 5px 8px; color: {t.danger};
+    }}
+    #suggestions {{
+        background: {t.surface}; border: 1px solid {t.accent}; border-radius: 7px; padding: 4px;
+    }}
+    #suggestions::item {{ border: none; border-radius: 4px; padding: 6px 8px; }}
     QComboBox {{ padding-right: 26px; }}
     QComboBox::drop-down {{ border: none; width: 24px; }}
     QComboBox::down-arrow {{ image: none; }}
@@ -207,7 +221,7 @@ def _stylesheet(t: Theme) -> str:
         background: {t.selection}; color: {t.text};
     }}
     QTableView QLineEdit, QTreeView QLineEdit {{
-        border: 1px solid {t.accent}; border-radius: 3px; padding: 0 6px;
+        border: 1px solid {t.accent}; border-radius: 5px; padding: 0 7px;
     }}
     QTreeView::branch {{ background: {t.surface}; }}
     QHeaderView {{ background: {t.surface}; }}
@@ -275,6 +289,7 @@ _ICONS = {
     "copy": '<rect x="8" y="8" width="12" height="12" rx="2"/>'
             '<path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
     "revert": '<path d="M4 4v6h6M4.5 10A8 8 0 1 1 4 13"/>',
+    "lock": '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
     "filter": '<path d="M3 5h18l-7 8.5V20l-4-2v-4.5z"/>',
 }
 

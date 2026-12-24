@@ -65,11 +65,13 @@ packetbender/
     xml_message.py         # XML detect/validate/pretty-print (xml.dom.minidom)
     layer_fields.py         # Generic L2-L4 field introspection for ANY scapy packet
     edits.py                 # Diff an edited packet, replay the changes on others
+    packet_filter.py          # Filter language (parse, FilterError, suggest)
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
   gui/
     main_window.py            # Files, undo history, filtering, applying edits
     packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
     packet_editor.py            # Editor panel; loads and writes back one record
+    filter_bar.py                # Filter bar: suggestions, mistake highlighting
     apply_bar.py                 # Pending changes, scope and match options, Apply
     theme.py, widgets.py          # Stylesheet/icons; shared widgets
   app.py                       # QApplication entry point
@@ -189,6 +191,13 @@ underlying traps are non-obvious and easy to reintroduce.
 - **Filter bar only applies on Enter**, not on every keystroke — this was a
   direct user request (avoid re-scanning the list mid-word). Don't wire it
   back to `textChanged`.
+- **The filter bar takes expressions or plain text.** `_is_expression()` in
+  `packet_filter.py` decides which was meant. Text copied from packets
+  (`a=sendrecv`, `<sip:x@example.com>;tag=1`) must keep working as text, while
+  a mistyped expression must raise `FilterError`, never silently match nothing.
+  To add a field, add it to `FIELDS`; checking and suggestions follow.
+- **Editable values must look editable** (direct user request): `ValueDelegate`
+  draws them as boxes, and anything read-only without a box and with a lock.
 - **Applying happens in the packet editor, not a popup** (direct user
   request). The Apply button always shows how many packets will change.
 - **Addresses are validated before Scapy sees them.** Scapy treats an invalid

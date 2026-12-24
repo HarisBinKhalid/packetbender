@@ -89,13 +89,13 @@ def test_selection_tracks_correct_record_after_sorting(window):
 def test_filter_does_not_apply_until_enter_is_pressed(window):
     window.filter_edit.setText("2265")
     assert window.packet_table.row_count() == 4
-    window.filter_edit.returnPressed.emit()
+    window.filter_bar.submit()
     assert window.packet_table.row_count() == 1
 
 
 def test_filter_matches_deep_sip_content_not_shown_in_columns(window):
     window.filter_edit.setText("application/sdp")
-    window.filter_edit.returnPressed.emit()
+    window.filter_bar.submit()
     shown = window.packet_table.shown_positions()
     assert len(shown) == 1
     assert window.model.records[shown[0]].has_sip
@@ -113,7 +113,7 @@ def test_protocol_chip_filters_and_combines_with_text(window):
     window._set_chip("UDP")
     assert window.packet_table.shown_positions() == [1, 2, 3]
     window.filter_edit.setText("2265")
-    window._apply_filter()
+    window.filter_bar.submit()
     assert window.packet_table.shown_positions() == [1]
 
 

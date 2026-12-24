@@ -22,7 +22,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -36,9 +35,11 @@ from PyQt6.QtWidgets import (
 )
 
 from packetbender.core.edits import apply_changes, diff_records, would_change
+from packetbender.core.packet_filter import CaptureIndex, PacketView, quote
 from packetbender.core.pcap_model import PcapModel
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import SCOPE_ALL, SCOPE_FILTERED, SCOPE_SELECTED, SCOPE_THIS
+from packetbender.gui.filter_bar import FilterBar
 from packetbender.gui.packet_editor import PacketEditor
 from packetbender.gui.packet_table import PacketTable
 from packetbender.gui.widgets import label, picture, set_state
@@ -75,9 +76,10 @@ class MainWindow(QMainWindow):
         self._redo: list[tuple[str, list]] = []
         self._saved_records: list = self.model.records
         self._save_path: str | None = None
-        self._needle = ""
+        self._filter = None  # the applied packet_filter.Filter
         self._chip = ""  # protocol being shown, "edited", or "" for all
         self._shown_chips: list | None = None
+        self._indexed_records: list | None = None
 
         self._build_ui()
         self._preview_timer = QTimer(self)
@@ -235,25 +237,11 @@ class MainWindow(QMainWindow):
 
         search_row = QHBoxLayout()
         search_row.setContentsMargins(14, 0, 14, 0)
-        self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText(
-            "Find an address, port, Call-ID, header, SDP text… then press Enter"
-        )
-        self.filter_edit.setAccessibleName("Filter packets")
-        self.search_icon = self.filter_edit.addAction(
-            QIcon(), QLineEdit.ActionPosition.LeadingPosition
-        )
-        self.clear_filter_action = self.filter_edit.addAction(
-            QIcon(), QLineEdit.ActionPosition.TrailingPosition
-        )
-        self.clear_filter_action.setToolTip("Clear the filter (Esc)")
-        self.clear_filter_action.triggered.connect(self._clear_filter)
-        self.clear_filter_action.setVisible(False)
-        # Only on Enter: re-scanning on each keystroke is slow and jumpy.
-        self.filter_edit.returnPressed.connect(self._apply_filter)
-        QShortcut(QKeySequence("Esc"), self.filter_edit, self._clear_filter,
-                  context=Qt.ShortcutContext.WidgetShortcut)
-        search_row.addWidget(self.filter_edit)
+        self.filter_bar = FilterBar()
+        self.filter_edit = self.filter_bar.edit
+        self.filter_bar.applied.connect(self._apply_filter)
+        self.filter_bar.cleared.connect(self._clear_filter)
+        search_row.addWidget(self.filter_bar)
         list_layout.addLayout(search_row)
 
         self.chip_row = QHBoxLayout()
@@ -321,8 +309,7 @@ class MainWindow(QMainWindow):
             if button.defaultAction() is self.theme_action:
                 name = "sun" if theme.current().name == "dark" else "moon"
             button.defaultAction().setIcon(theme.icon(name))
-        self.search_icon.setIcon(theme.icon("search", theme.current().muted))
-        self.clear_filter_action.setIcon(theme.icon("close", theme.current().muted))
+        self.filter_bar.refresh_theme()
 
     # ------------------------------------------------------------------
     # Opening
@@ -354,8 +341,9 @@ class MainWindow(QMainWindow):
         self._redo.clear()
         self._saved_records = self.model.records
         self._save_path = None
-        self._needle = self._chip = ""
-        self.filter_edit.clear()
+        self._filter = None
+        self._chip = ""
+        self.filter_bar.set_text("")
         self.current_index = None
         self._set_clean()
         self.editor.clear()
@@ -772,19 +760,19 @@ class MainWindow(QMainWindow):
         self.filter_edit.setFocus()
         self.filter_edit.selectAll()
 
-    def _apply_filter(self) -> None:
-        self._needle = self.filter_edit.text().strip().lower()
+    def _apply_filter(self, found) -> None:
+        self._filter = found
         self._run_filter()
 
     def _clear_filter(self) -> None:
-        self.filter_edit.clear()
-        self._needle = self._chip = ""
-        self._run_filter()
+        self.filter_bar.set_text("")
+        self._chip = ""
+        self._apply_filter(None)
 
     def _filter_by(self, text: str) -> None:
-        self.filter_edit.setText(text)
         self._chip = ""
-        self._apply_filter()
+        self.filter_bar.set_text(text)
+        self.filter_bar.submit()
 
     def _set_chip(self, chip: str) -> None:
         self._chip = chip
@@ -793,12 +781,11 @@ class MainWindow(QMainWindow):
     def _run_filter(self) -> None:
         table = self.packet_table
         visible = None
-        if self._needle or self._chip:
+        if self._filter or self._chip:
             visible = {
                 p for p, record in enumerate(self.model.records)
                 if self._chip_matches(p) and (
-                    not self._needle or self._needle in self._row_text(p)
-                    or self._needle in record.searchable_text()
+                    self._filter is None or self._filter.matches(self._view(p, record))
                 )
             }
         table.set_visible_positions(visible)
@@ -806,10 +793,15 @@ class MainWindow(QMainWindow):
         if self.current_index is not None:
             table.highlight([self.current_index])
         self.list_stack.setCurrentIndex(1 if visible is not None and not visible else 0)
-        self.clear_filter_action.setVisible(visible is not None)
         self._refresh_state()
         if self.dirty:
             self._refresh_pending()
+
+    def _view(self, position: int, record) -> PacketView:
+        return PacketView(
+            record, position, self.packet_table.source.summary(position),
+            lambda: f"{self._row_text(position)} {record.searchable_text()}",
+        )
 
     def _row_text(self, position: int) -> str:
         source = self.packet_table.source
@@ -871,10 +863,13 @@ class MainWindow(QMainWindow):
         record = self.model.records[position]
         call_id = record.sip.get("Call-ID") or record.sip.get("i") if record.has_sip else None
         if call_id:
-            add("Show only this call", lambda: self._filter_by(call_id), "filter")
+            add("Show only this call",
+                lambda: self._filter_by(f"sip.call_id == {quote(call_id)}"), "filter")
         value = source.text(position, key)
         if key in ("src", "dst", "src_port", "dst_port") and value:
-            add(f"Show only packets with {value}", lambda: self._filter_by(value), "filter")
+            field = "ip.addr" if key in ("src", "dst") else "port"
+            add(f"Show only packets with {value}",
+                lambda: self._filter_by(f"{field} == {value}"), "filter")
         if not menu.actions()[-1].isSeparator():
             menu.addSeparator()
         many = f" {len(targets):,} packets" if len(targets) > 1 else ""
@@ -896,6 +891,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_state(self) -> None:
         records, table = self.model.records, self.packet_table
+        if records is not self._indexed_records:
+            self._indexed_records = records
+            self.filter_bar.set_index(CaptureIndex(
+                [self._view(p, record) for p, record in enumerate(records)]
+            ))
         self._refresh_chips()
         self._refresh_scopes()
         self.save_action.setEnabled(bool(records))

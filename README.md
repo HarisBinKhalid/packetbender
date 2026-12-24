@@ -43,8 +43,7 @@ value.
     port is on the opposite end.
 - **Undo and redo** everything, or revert packets to how they were captured.
 - **Packet list** with sorting, optional columns (right-click the header),
-  protocol filters, and a search that also looks inside SIP, SDP, RTP and
-  XML content. Right-click a packet to show only its call, or to duplicate
+  protocol buttons, and a filter bar (see below). Right-click a packet to show only its call, or to duplicate
   or delete it.
 - **Layers tab** (every packet): L2-L4 header fields. Lengths and checksums
   are automatic; type a value or untick "Auto" to set one yourself.
@@ -111,10 +110,25 @@ packetbender
 4. **Save** writes a new file the first time, and updates that file after
    that.
 
+### Filters
+
+Type in the filter bar and press Enter. Suggestions appear as you type: use
+the arrow keys and Enter, or Tab for the first one. The bar turns red and
+says what's wrong if a filter has a mistake.
+
+| Filter | Shows |
+| --- | --- |
+| `ip.addr == 10.0.0.1` | Packets to or from an address (`10.0.0.0/24` works too) |
+| `sip.method == INVITE` | INVITE requests and their responses |
+| `sip.call_id contains abc` | Any SIP header, with `_` in place of `-` |
+| `port >= 5060 and not rtp` | Combine with `and`, `or`, `not` and `( )` |
+| `edited` | Packets you've changed |
+| `any other text` | Packets containing that text anywhere |
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open / save / save as |
-| Ctrl+F | Search packets (Enter to apply, Esc to clear) |
+| Ctrl+F | Filter packets (Enter to apply, Esc to clear) |
 | Ctrl+Enter | Apply the edit |
 | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | Undo / redo |
 | Enter / Delete | Edit / delete the selected packets |
@@ -172,11 +186,13 @@ packetbender/
     xml_message.py        # XML detection, validation, and pretty-printing
     layer_fields.py         # Generic L2-L4 field introspection/editing for any packet
     edits.py                 # Work out what an edit changed and replay it on other packets
+    packet_filter.py          # Filter language: parsing, checking, suggestions
     pcap_model.py             # PCAP load/save + checksum/length recalculation via Scapy
   gui/
     main_window.py            # Files, undo history, filtering; ties the parts together
     packet_table.py            # Packet list: model, sorting, filtering
     packet_editor.py            # Editor panel: Layers/SIP/Body/SDP/XML/RTP/Payload tabs
+    filter_bar.py                # Filter bar with suggestions
     apply_bar.py                 # What changed, which packets get it, and how many
     theme.py                      # Colours, stylesheet, icons
     widgets.py                     # Small shared widgets
