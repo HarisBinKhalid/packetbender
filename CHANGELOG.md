@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Syntax highlighting for the raw SIP body/header editor.
 - Dissection of RTP CSRC lists and header extensions (currently passed through as opaque payload).
 
+### Changed
+- Saving now writes packets you didn't edit back byte-for-byte. Previously every packet had its lengths and checksums recalculated on save, edited or not.
+
+### Fixed
+- Layers tab edits were silently discarded when selecting another packet, saving, or opening Bulk Edit without pressing Apply first.
+- Saving converted CRLF line endings in SIP bodies to LF, even in packets nobody edited. Applying an edit also altered line endings and some binary bytes in payloads that weren't themselves edited.
+- SIP messages using the compact `l` header gained a second, conflicting `Content-Length` header; the existing header is now updated instead.
+- Changing a Layers tab field back to its earlier value after applying was ignored.
+- After switching packets with unapplied edits, the list highlighted the previous packet instead of the one being edited.
+- Applying the editor after a Bulk Edit could undo the bulk change on the open packet.
+- An invalid value (e.g. an incomplete IP address) raised an uncaught error on Apply. The edit is now rejected with a message and the packet is left unchanged.
+
 ## [0.5.0] - 2026-08-04
 
 ### Added

@@ -9,6 +9,7 @@ SIP body get the same structured editors nested inside the SIP tab.
 
 from __future__ import annotations
 
+import copy
 import os
 from xml.parsers.expat import ExpatError
 
@@ -81,6 +82,20 @@ def _is_xml_content_type(content_type: str) -> bool:
     return content_type in ("application/xml", "text/xml") or content_type.endswith("+xml")
 
 
+def _editor_text(edit: QPlainTextEdit) -> str:
+    """Like toPlainText(), which would also turn non-breaking spaces (byte
+    0xA0 in a Latin-1 payload) into ordinary ones."""
+    return edit.document().toRawText().replace("\u2029", "\n")
+
+
+def _restore_newlines(text: str, original: str) -> str:
+    """Qt text editors only hold bare LFs; put back the CRLFs that SIP and
+    SDP use unless the original text was itself LF-only."""
+    if "\n" in original and "\r\n" not in original:
+        return text
+    return text.replace("\n", "\r\n")
+
+
 class NumericTableWidgetItem(QTableWidgetItem):
     """QTableWidgetItem sorts by comparing display text by default, which
     orders "115" before "86" lexicographically. This compares the actual
@@ -105,6 +120,9 @@ class MainWindow(QMainWindow):
         self.model = PcapModel()
         self.current_index: int | None = None
         self.layer_rows = []
+        # What each payload editor showed right after loading, to tell
+        # whether the user changed it (see _is_edited).
+        self._loaded_content: dict[QWidget, object] = {}
         self.dirty = False
 
         self._build_ui()
@@ -215,6 +233,7 @@ class MainWindow(QMainWindow):
         self.layer_table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch
         )
+        self.layer_table.itemChanged.connect(self._mark_dirty)
         layout.addWidget(self.layer_table)
         return widget
 
@@ -399,7 +418,8 @@ class MainWindow(QMainWindow):
             return
 
         if self.dirty and self.current_index is not None:
-            self._apply_editor_to_record()
+            if not self._apply_editor_to_record():
+                return
 
         path, _ = QFileDialog.getSaveFileName(
             self, "Save PCAP As", "", "PCAP files (*.pcap);;All files (*)"
@@ -421,7 +441,8 @@ class MainWindow(QMainWindow):
             return
 
         if self.dirty and self.current_index is not None:
-            self._apply_editor_to_record()
+            if not self._apply_editor_to_record():
+                return
 
         filter_active = bool(self.filter_edit.text().strip())
         dialog = BulkEditDialog(self, filter_active, self._bulk_edit_target_records)
@@ -448,9 +469,8 @@ class MainWindow(QMainWindow):
 
         self._populate_packet_table()
         if self.current_index is not None:
-            visual_row = self._visual_row_for_index(self.current_index)
-            if visual_row is not None:
-                self.packet_table.selectRow(visual_row)
+            self._select_record_row(self.current_index)
+            self._reload_editor()
 
         self.status.showMessage(f"Bulk edit changed {changed} packet(s)")
         QMessageBox.information(self, "Bulk edit complete", f"Changed {changed} packet(s).")
@@ -547,18 +567,41 @@ class MainWindow(QMainWindow):
         if not rows:
             return
 
+        # Resolve this first: applying repopulates (and may re-sort) the table.
+        record_index = self._record_index_at_row(rows[0].row())
         if self.dirty and self.current_index is not None:
             self._apply_editor_to_record()
+            self._select_record_row(record_index)
 
-        record_index = self._record_index_at_row(rows[0].row())
         self.current_index = record_index
-        record = self.model.records[record_index]
-
-        self._load_layers_tab(record)
-        self._configure_payload_tabs(record)
+        self._load_editor(self.model.records[record_index])
         self._set_editor_enabled(True)
         self.status.showMessage(f"Editing packet {record_index}")
+
+    def _select_record_row(self, record_index: int) -> None:
+        """Highlight a record's row without treating it as the user
+        selecting a different packet."""
+        visual_row = self._visual_row_for_index(record_index)
+        if visual_row is None:
+            return
+        self.packet_table.blockSignals(True)
+        self.packet_table.selectRow(visual_row)
+        self.packet_table.blockSignals(False)
+
+    def _load_editor(self, record) -> None:
+        self._load_layers_tab(record)
+        self._configure_payload_tabs(record)
         self.dirty = False
+
+    def _reload_editor(self) -> None:
+        """Refresh the editor from the current record, keeping the open
+        tabs. Needed after any change to the record, since later edits are
+        detected by comparing against what was loaded."""
+        tab, body_tab = self.tabs.currentWidget(), self.sip_body_tabs.currentWidget()
+        self._load_editor(self.model.records[self.current_index])
+        for tabs, widget in ((self.tabs, tab), (self.sip_body_tabs, body_tab)):
+            if tabs.indexOf(widget) != -1:
+                tabs.setCurrentWidget(widget)
 
     def _on_row_double_clicked(self, row: int, _column: int) -> None:
         """Guarantee the editor panel is visible and showing this packet,
@@ -653,28 +696,37 @@ class MainWindow(QMainWindow):
             self._load_sdp_table(self.sdp_table, record.sdp)
         elif record.has_xml:
             self.tabs.addTab(self.xml_tab, "XML")
-            self.xml_edit.blockSignals(True)
-            self.xml_edit.setPlainText(record.xml)
-            self.xml_edit.blockSignals(False)
+            self._load_text(self.xml_edit, record.xml)
         elif record.packet.haslayer(Raw):
             self.tabs.addTab(self.raw_tab, "Raw Payload")
             self._load_raw_tab(record)
 
+    def _load_text(self, edit: QPlainTextEdit, text: str) -> None:
+        edit.blockSignals(True)
+        edit.setPlainText(text)
+        edit.blockSignals(False)
+        self._loaded_content[edit] = _editor_text(edit)
+
+    def _is_edited(self, editor: QWidget) -> bool:
+        if isinstance(editor, QTableWidget):
+            current = self._apply_sdp_table(editor)
+        else:
+            current = _editor_text(editor)
+        return current != self._loaded_content.get(editor)
+
     def _load_sip_tab(self, sip: SipMessage) -> None:
         self.header_table.blockSignals(True)
         self.start_line_edit.blockSignals(True)
-        self.body_edit.blockSignals(True)
 
         self.start_line_edit.setText(sip.start_line)
         self.header_table.setRowCount(len(sip.headers))
         for row, header in enumerate(sip.headers):
             self.header_table.setItem(row, 0, QTableWidgetItem(header.name))
             self.header_table.setItem(row, 1, QTableWidgetItem(header.value))
-        self.body_edit.setPlainText(sip.body.decode("utf-8", errors="replace"))
+        self._load_text(self.body_edit, sip.body.decode("utf-8", errors="replace"))
 
         self.header_table.blockSignals(False)
         self.start_line_edit.blockSignals(False)
-        self.body_edit.blockSignals(False)
 
         for tab in (self.sip_sdp_tab, self.sip_xml_tab):
             idx = self.sip_body_tabs.indexOf(tab)
@@ -687,28 +739,27 @@ class MainWindow(QMainWindow):
             self._load_sdp_table(self.sip_sdp_table, sdp)
             self.sip_body_tabs.addTab(self.sip_sdp_tab, "SDP Fields")
         elif _is_xml_content_type(content_type) or (not content_type and looks_like_xml(sip.body)):
-            self.sip_xml_edit.blockSignals(True)
-            self.sip_xml_edit.setPlainText(sip.body.decode("utf-8", errors="replace"))
-            self.sip_xml_edit.blockSignals(False)
+            self._load_text(self.sip_xml_edit, sip.body.decode("utf-8", errors="replace"))
             self.sip_body_tabs.addTab(self.sip_xml_tab, "XML")
 
         self.sip_body_tabs.setCurrentIndex(0)
 
     def _apply_sip_tab(self, record) -> None:
-        # The Text tab is the canonical body source; if the user was
-        # editing the structured SDP/XML view instead, sync it back to
-        # Text first so headers like Content-Length are computed from
-        # what they actually see there.
+        # The Text tab is the canonical body source, unless the user edited
+        # the structured SDP/XML view they're looking at. An unedited body
+        # keeps its original bytes, which the editors can't represent
+        # exactly (CRLFs, non-UTF-8 content).
+        body = record.sip.body
+        original_text = body.decode("utf-8", errors="replace")
         current_sub_tab = self.sip_body_tabs.currentWidget()
-        if current_sub_tab is self.sip_sdp_tab:
-            sdp = self._apply_sdp_table(self.sip_sdp_table)
-            self.body_edit.blockSignals(True)
-            self.body_edit.setPlainText(sdp.serialize().decode("utf-8", errors="replace"))
-            self.body_edit.blockSignals(False)
-        elif current_sub_tab is self.sip_xml_tab:
-            self.body_edit.blockSignals(True)
-            self.body_edit.setPlainText(self.sip_xml_edit.toPlainText())
-            self.body_edit.blockSignals(False)
+        if current_sub_tab is self.sip_sdp_tab and self._is_edited(self.sip_sdp_table):
+            body = self._apply_sdp_table(self.sip_sdp_table).serialize()
+        else:
+            edit = self.body_edit
+            if current_sub_tab is self.sip_xml_tab and self._is_edited(self.sip_xml_edit):
+                edit = self.sip_xml_edit
+            if self._is_edited(edit):
+                body = _restore_newlines(_editor_text(edit), original_text).encode("utf-8")
 
         headers = []
         for row in range(self.header_table.rowCount()):
@@ -723,7 +774,7 @@ class MainWindow(QMainWindow):
 
         record.sip.start_line = self.start_line_edit.text()
         record.sip.headers = headers
-        record.sip.body = self.body_edit.toPlainText().encode("utf-8")
+        record.sip.body = body
 
     def _load_sdp_table(self, table: QTableWidget, sdp: SdpMessage) -> None:
         table.blockSignals(True)
@@ -732,6 +783,7 @@ class MainWindow(QMainWindow):
             table.setItem(row, 0, QTableWidgetItem(line.type))
             table.setItem(row, 1, QTableWidgetItem(line.value))
         table.blockSignals(False)
+        self._loaded_content[table] = self._apply_sdp_table(table)
 
     def _apply_sdp_table(self, table: QTableWidget) -> SdpMessage:
         lines = []
@@ -774,43 +826,63 @@ class MainWindow(QMainWindow):
             setattr(record.rtp, name, int(text, 0))
 
     def _load_raw_tab(self, record) -> None:
-        self.raw_edit.blockSignals(True)
         payload = bytes(record.packet[Raw].load)
-        self.raw_edit.setPlainText(payload.decode("latin-1"))
-        self.raw_edit.blockSignals(False)
+        self._load_text(self.raw_edit, payload.decode("latin-1"))
 
     def _apply_raw_tab(self, record) -> None:
-        record.packet[Raw].load = self.raw_edit.toPlainText().encode("latin-1")
+        if not self._is_edited(self.raw_edit):
+            return
+        original = bytes(record.packet[Raw].load).decode("latin-1")
+        text = _restore_newlines(_editor_text(self.raw_edit), original)
+        record.packet[Raw].load = text.encode("latin-1")
 
     # ------------------------------------------------------------------
     # Apply / dirty tracking
     # ------------------------------------------------------------------
-    def _apply_editor_to_record(self) -> None:
+    def _apply_editor_to_record(self) -> bool:
+        """Apply the editor to the current packet. An invalid value (e.g.
+        a half-typed IP address) leaves the packet as it was and returns
+        False - an exception escaping a Qt slot would abort the app."""
         if self.current_index is None:
-            return
+            return False
 
         record = self.model.records[self.current_index]
+        backup = copy.deepcopy(record)
+        try:
+            self._write_editor_to(record)
+            bytes(record.packet)  # some bad values only fail when encoded
+        except Exception as exc:  # noqa: BLE001 - scapy raises many types
+            self.model.records[self.current_index] = backup
+            self._reload_editor()
+            QMessageBox.warning(
+                self, "Edits not applied",
+                f"Packet {self.current_index} was left unchanged because an "
+                f"edited value is not valid: {exc}",
+            )
+            return False
 
+        self._populate_packet_table()
+        self._select_record_row(self.current_index)
+        self._reload_editor()
+        self.status.showMessage(f"Applied edits to packet {self.current_index}")
+        return True
+
+    def _write_editor_to(self, record) -> None:
         self._apply_layers_tab(record)
         if record.has_sip:
             self._apply_sip_tab(record)
         elif record.has_rtp:
             self._apply_rtp_tab(record)
         elif record.has_sdp:
-            record.sdp = self._apply_sdp_table(self.sdp_table)
+            if self._is_edited(self.sdp_table):
+                record.sdp = self._apply_sdp_table(self.sdp_table)
         elif record.has_xml:
-            record.xml = self.xml_edit.toPlainText()
+            if self._is_edited(self.xml_edit):
+                record.xml = _restore_newlines(_editor_text(self.xml_edit), record.xml)
         elif record.packet.haslayer(Raw):
             self._apply_raw_tab(record)
 
         record.apply_edits()
-
-        self._populate_packet_table()
-        visual_row = self._visual_row_for_index(self.current_index)
-        if visual_row is not None:
-            self.packet_table.selectRow(visual_row)
-        self.dirty = False
-        self.status.showMessage(f"Applied edits to packet {self.current_index}")
 
     def _add_header_row(self) -> None:
         row = self.header_table.rowCount()

@@ -40,6 +40,34 @@ class PacketRecord:
     # the generic field editor - these are left alone on save instead of
     # being recomputed.
     manual_fields: set = field(default_factory=set)
+    # The parsed payload as last read from / written to `packet`. Parsing
+    # normalizes formatting, so the payload is only re-serialized when
+    # this shows it was really edited.
+    _synced_payload: object = field(init=False, repr=False, default=None)
+
+    # Captured bytes, kept here because Packet.copy() drops `original`.
+    _captured: bytes = field(init=False, repr=False, default=b"")
+
+    def __post_init__(self) -> None:
+        self._captured = self.packet.original
+        self._synced_payload = self._payload_state()
+
+    def _payload_state(self):
+        if self.sip is not None:
+            headers = tuple((h.name, h.value) for h in self.sip.headers)
+            return self.sip.start_line, headers, self.sip.body
+        if self.rtp is not None:
+            return serialize_rtp(self.rtp, self.rtp_media)
+        if self.sdp is not None:
+            return self.sdp.serialize()
+        return self.xml
+
+    def is_modified(self) -> bool:
+        """Whether this packet differs from what was captured."""
+        return (
+            self._payload_state() != self._synced_payload
+            or bytes(self.packet) != self._captured
+        )
 
     @property
     def has_sip(self) -> bool:
@@ -148,11 +176,12 @@ class PacketRecord:
         return " ".join(parts).lower()
 
     def apply_edits(self) -> None:
-        """Write payload-level edits (SIP/RTP) back into the packet, then
-        recompute length/checksum fields that weren't manually pinned."""
-        pkt = self.packet
-
-        if self.sip is not None:
+        """Write payload-level edits (SIP/RTP/SDP/XML), if any, back into
+        the packet, then recompute length/checksum fields that weren't
+        manually pinned."""
+        if self._payload_state() == self._synced_payload:
+            pass
+        elif self.sip is not None:
             new_payload = self.sip.serialize(fix_content_length=True)
             self._set_raw_payload(new_payload)
         elif self.rtp is not None:
@@ -162,6 +191,8 @@ class PacketRecord:
             self._set_raw_payload(self.sdp.serialize())
         elif self.xml is not None:
             self._set_raw_payload(self.xml.encode("utf-8"))
+        # Read after serializing, which may itself update Content-Length.
+        self._synced_payload = self._payload_state()
 
         pkt = self.packet
         for layer_name, fields in COMPUTED_FIELDS.items():
@@ -273,8 +304,11 @@ class PcapModel:
             self.unrecognized_linktype_warning = None
 
     def save(self, path: str) -> None:
+        # Packets nobody edited are written back byte-for-byte, including
+        # any wrong checksums or odd formatting they were captured with.
         for record in self.records:
-            record.apply_edits()
+            if record.is_modified():
+                record.apply_edits()
 
         packets = [r.packet for r in self.records]
         wrpcap(path, packets)

@@ -20,7 +20,7 @@ showed up against real captured data, not hand-built Scapy packets.
 
 ## Current state
 
-Version 0.5.0, 71 passing tests, actively iterating based on
+Version 0.5.0, actively iterating based on
 direct user testing/feedback (not a spec handed down up front — the whole
 history is "try it, report what's broken or missing, fix it"). Published
 on GitHub (see "Repository and CI" below).
@@ -71,6 +71,13 @@ present, deletes computed length/checksum fields (unless manually pinned) to
 force Scapy to recompute them, then calls `finalize_packet()` to clear
 Scapy's dissection cache. **Every mutation path (single-packet edit, bulk
 edit) must go through this** — don't hand-roll a parallel path.
+
+Payloads are only re-serialized when the parsed view differs from
+`_synced_payload`, and `PcapModel.save()` skips records whose
+`is_modified()` is false, so unedited data stays byte-identical. In the GUI,
+payload editors are likewise only written back when `_is_edited()`: Qt text
+widgets can't hold CRLF or every byte value. `tests/test_lossless_editing.py`
+covers this.
 
 ### GUI structure
 
