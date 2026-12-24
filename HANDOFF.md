@@ -256,6 +256,13 @@ underlying traps are non-obvious and easy to reintroduce.
    `packet_table.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
    on startup to override it.
 
+8. **Lambdas that hold a widget Qt made**: connecting a widget's signal to a
+   lambda that uses that same widget is safe only if Python created it. For one
+   that Qt made (as `horizontalHeader()` was),
+   Python's garbage collector can clear the lambda while it's still connected, and
+   the next signal is a segfault. It works until the first collection, so tests
+   miss it. Connect a method and look the widget up there, or use `sender()`.
+
 ## Design decisions worth knowing (so you don't relitigate them)
 
 - **RTP detection is a heuristic** (`version` bits == 2 in the first byte).

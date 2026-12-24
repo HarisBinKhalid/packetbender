@@ -410,9 +410,7 @@ class PacketTable(QTableView):
         header.setSectionsMovable(True)
         header.setMinimumSectionSize(30)
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        header.customContextMenuRequested.connect(
-            lambda pos: self.show_column_menu(header.mapToGlobal(pos), header.logicalIndexAt(pos))
-        )
+        header.customContextMenuRequested.connect(self._on_header_menu)
         self._style_columns()
         header.sectionMoved.connect(self._on_columns_moved)
         # Explicit, because Qt's default indicator is column 0 *descending*.
@@ -586,6 +584,10 @@ class PacketTable(QTableView):
             return
         new.width = max(new.width, old.width)
         self.set_columns([new if c is old else c for c in self.columns()])
+
+    def _on_header_menu(self, pos) -> None:
+        header = self.horizontalHeader()
+        self.show_column_menu(header.mapToGlobal(pos), header.logicalIndexAt(pos))
 
     def show_column_menu(self, where, at: int = -1) -> None:
         self.column_menu(at).exec(where)

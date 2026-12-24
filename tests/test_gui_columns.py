@@ -1,7 +1,10 @@
 """Choosing columns, and using values from the editor as filters and columns."""
 
+import gc
+
 import pytest
-from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtCore import QPoint, Qt, QTimer
+from PyQt6.QtGui import QContextMenuEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu
 from scapy.utils import wrpcap
@@ -176,6 +179,7 @@ def test_a_value_being_typed_in(window):
     tree = window.editor.layer_tree
     item = window.editor.field_item("IP", "ttl")
     tree.editItem(item, 1)
+    gc.collect()  # must not break the connections of the box
     box = tree.findChild(QLineEdit)
     box.selectAll()
     QTest.keyClicks(box, "9")
@@ -215,3 +219,24 @@ def test_filtering_from_the_packet_list(window):
     assert table.shown_positions() == [23, 24]
     _press(window._packet_menu(23, table.column_index("src")), "Show packets to and from")
     assert len(table.shown_positions()) == 25
+
+
+def test_right_clicking_a_header(window):
+    table = window.packet_table
+    header = table.horizontalHeader()
+    at = QPoint(header.sectionViewportPosition(1) + 10, 10)
+    where = header.viewport().mapToGlobal(at)
+    del header
+    gc.collect()  # used to crash the app on the next right-click
+    seen = []
+
+    def look():
+        menu = QApplication.activePopupWidget()
+        seen.extend(_labels(menu))
+        menu.close()
+    QTimer.singleShot(0, look)
+    QApplication.sendEvent(
+        table.horizontalHeader().viewport(),
+        QContextMenuEvent(QContextMenuEvent.Reason.Mouse, at, where),
+    )
+    assert "Change “Time”…" in seen and "Remove “Time”" in seen

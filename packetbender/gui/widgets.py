@@ -189,13 +189,20 @@ class ValueDelegate(QStyledItemDelegate):
             # Pass on each keystroke, so the value is checked and can be
             # applied without having to leave the box first.
             editor.setProperty("before", index.data())
-            editor.textEdited.connect(lambda _text: self.commitData.emit(editor))
+            editor.setProperty("place", QPersistentModelIndex(index))
             editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            place = QPersistentModelIndex(index)
-            editor.customContextMenuRequested.connect(lambda pos: self.menu_requested.emit(
-                editor, place, editor.mapToGlobal(pos)
-            ))
+            # Not lambdas that hold the editor: Qt made it, so Python may
+            # clear them while they're still connected (see HANDOFF.md).
+            editor.textEdited.connect(self._on_typed)
+            editor.customContextMenuRequested.connect(self._on_editor_menu)
         return editor
+
+    def _on_typed(self, _text: str) -> None:
+        self.commitData.emit(self.sender())
+
+    def _on_editor_menu(self, pos) -> None:
+        editor = self.sender()
+        self.menu_requested.emit(editor, editor.property("place"), editor.mapToGlobal(pos))
 
     def setEditorData(self, editor, index) -> None:  # noqa: N802 - Qt override
         # Our own commits come back here; resetting the text would move the
