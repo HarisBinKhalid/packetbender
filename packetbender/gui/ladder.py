@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import QScrollArea, QSizePolicy, QToolTip, QVBoxLayout, QWidget
 
 from packetbender.gui import theme
 
 _GUTTER = 74  # for the times
+_COLUMN = 160  # at least; it scrolls sideways if there are too many
 _ROW, _NOTE = 40, 17
 _HEAD = 34
 
@@ -41,7 +42,12 @@ class _Heads(QWidget):
     def __init__(self, ladder: "_Canvas") -> None:
         super().__init__()
         self.ladder = ladder
+        self.offset = 0  # how far the ladder is scrolled sideways
         self.setFixedHeight(_HEAD)
+
+    def scroll_to(self, offset: int) -> None:
+        self.offset = offset
+        self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
         painter = QPainter(self)
@@ -50,6 +56,7 @@ class _Heads(QWidget):
         font = painter.font()
         font.setBold(True)
         painter.setFont(font)
+        painter.translate(-self.offset, 0)
         width = self.ladder.column_width()
         for host, x in self.ladder.columns().items():
             text = painter.fontMetrics().elidedText(
@@ -66,6 +73,9 @@ class _Heads(QWidget):
 
 class _Canvas(QWidget):
     clicked = pyqtSignal(int)
+    moved = pyqtSignal(int)  # to a rung, with the keyboard
+    opened = pyqtSignal(int)
+    menu_requested = pyqtSignal(int, QPoint)  # and where on the screen
 
     def __init__(self) -> None:
         super().__init__()
@@ -84,7 +94,7 @@ class _Canvas(QWidget):
             host for r in rungs if r.source for host in (r.source, r.target)
         ))
         self.setFixedHeight(sum(r.height for r in rungs) + 12)
-        self.setMinimumWidth(_GUTTER + 130 * max(len(self._hosts), 2))
+        self.setMinimumWidth(_GUTTER + _COLUMN * max(len(self._hosts), 2))
         self.update()
 
     def column_width(self) -> float:
@@ -96,6 +106,9 @@ class _Canvas(QWidget):
 
     def row_top(self, row: int) -> int:
         return sum(r.height for r in self.rungs[:row])
+
+    def row_of(self, key: int | None) -> int | None:
+        return next((i for i, r in enumerate(self.rungs) if r.key == key and r.source), None)
 
     def _row_at(self, y: float) -> int | None:
         top = 0
@@ -200,14 +213,33 @@ class _Canvas(QWidget):
         if row is not None and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.rungs[row].key)
 
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt override
+        row = self._row_at(event.position().y())
+        if row is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.opened.emit(self.rungs[row].key)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt override
+        where = event.globalPos()
+        if event.reason() == event.Reason.Keyboard:
+            row = self.row_of(self.current)
+            if row is not None:
+                where = self.mapToGlobal(QPoint(_GUTTER, self.row_top(row) + _ROW))
+        else:
+            row = self._row_at(event.pos().y())
+        if row is not None:
+            self.menu_requested.emit(self.rungs[row].key, where)
+
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
         step = {Qt.Key.Key_Up: -1, Qt.Key.Key_Down: 1}.get(event.key())
         keys = [r.key for r in self.rungs if r.source]
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.current in keys:
+            self.opened.emit(self.current)
+            return
         if step is None or not keys:
             super().keyPressEvent(event)
             return
         at = keys.index(self.current) + step if self.current in keys else 0
-        self.clicked.emit(keys[max(0, min(at, len(keys) - 1))])
+        self.moved.emit(keys[max(0, min(at, len(keys) - 1))])
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ToolTip:
@@ -221,7 +253,11 @@ class _Canvas(QWidget):
 
 class Ladder(QWidget):
     """A ladder with its heading, in a scroll area."""
-    clicked = pyqtSignal(int)  # the rung's key
+    # Each gives the rung's key.
+    clicked = pyqtSignal(int)
+    moved = pyqtSignal(int)
+    opened = pyqtSignal(int)
+    menu_requested = pyqtSignal(int, QPoint)
 
     def __init__(self, name: str) -> None:
         super().__init__()
@@ -232,7 +268,7 @@ class Ladder(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.canvas)
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.horizontalScrollBar().valueChanged.connect(self.heads.scroll_to)
         self.scroll.viewport().installEventFilter(self)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -240,18 +276,31 @@ class Ladder(QWidget):
         layout.addWidget(self.heads)
         layout.addWidget(self.scroll, 1)
         self.canvas.clicked.connect(self.clicked)
+        self.canvas.moved.connect(self.moved)
+        self.canvas.opened.connect(self.opened)
+        self.canvas.menu_requested.connect(self.menu_requested)
 
     def set_rungs(self, rungs: list[Rung]) -> None:
         self.canvas.set_rungs(rungs)
-        self.setMinimumWidth(self.canvas.minimumWidth() + 14)
         self.heads.update()
 
-    def set_current(self, key: int | None) -> None:
+    def mark(self, key: int | None) -> None:
         self.canvas.current = key
         self.canvas.update()
-        row = next((i for i, r in enumerate(self.canvas.rungs) if r.key == key), None)
+
+    def set_current(self, key: int | None) -> None:
+        """Mark a rung and scroll to it. One that's already marked stays
+        where it is, so that it doesn't move between two clicks."""
+        if key == self.canvas.current:
+            return
+        self.mark(key)
+        row = self.canvas.row_of(key)
         if row is not None:
-            self.scroll.ensureVisible(0, self.canvas.row_top(row) + 20, 0, 40)
+            columns, rung = self.canvas.columns(), self.canvas.rungs[row]
+            a, b = columns[rung.source], columns[rung.target]
+            room = self.scroll.viewport().width() // 2
+            self.scroll.ensureVisible(int(a + b) // 2, self.canvas.row_top(row) + 20,
+                                      min(int(abs(b - a) / 2) + 20, room), 40)
 
     def eventFilter(self, _watched, event) -> bool:  # noqa: N802 - Qt override
         if event.type() == QEvent.Type.Resize:

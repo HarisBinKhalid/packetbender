@@ -62,7 +62,7 @@ FEATURES = (
     )),
     Topic("calls", "Follow calls", (
         ("See a call as a diagram", "Open Calls to see each call's messages and RTP streams in "
-         "order. Click a message to edit it."),
+         "order. Double-click a message to edit it, or right-click a stream to go to it."),
         ("Compare before and after", "Choose Side by side to see the call as captured next to "
          "how it is now, with every change marked."),
     )),

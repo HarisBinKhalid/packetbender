@@ -281,6 +281,7 @@ def _stylesheet(t: Theme) -> str:
     QScrollBar::handle:hover {{ background: {t.muted}; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+    QAbstractScrollArea::corner {{ background: transparent; border: none; }}
 
     QProgressBar {{
         background: {t.raised}; border: none; border-radius: 4px; max-height: 8px;

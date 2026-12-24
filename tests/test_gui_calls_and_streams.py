@@ -35,21 +35,76 @@ def _streams(window):
     return window.stream_view
 
 
-def test_clicking_a_message_opens_it(window):
+def test_double_clicking_a_message_opens_it(window):
     view = _calls(window)
     assert window.navigation.buttons["calls"].count == 1
     canvas = view.now.canvas
     assert [r.kind for r in canvas.rungs].count("RTP") == 1
-    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, canvas.row_top(1) + 20))
+    at = QPoint(200, canvas.row_top(1) + 20)
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=at)
+    assert window.current_index == canvas.current == 1 and not window.editor.isVisible()
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=at)
     assert window.current_index == 1 and window.editor.isVisible()
     QTest.keyClick(canvas, Qt.Key.Key_Down)
     assert window.current_index == 2
+    window._close_editor()
+    QTest.keyClick(canvas, Qt.Key.Key_Return)
+    assert window.current_index == 2 and window.editor.isVisible()
     window.grab()  # draws everything
+
+
+def test_a_stream_in_a_call(window):
+    view = _calls(window)
+    canvas = view.now.canvas
+    row = next(i for i, r in enumerate(canvas.rungs) if r.kind == "RTP")
+    at = QPoint(200, canvas.row_top(row) + 20)
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=at)
+    assert canvas.current == canvas.rungs[row].key and window.current_index == 3
+    assert window.navigation.value() == "calls" and not window.editor.isVisible()
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=at)
+    assert window.navigation.value() == "calls" and window.editor.isVisible()
+    assert [a.text() for a in view._menu(0).actions()] == ["Edit"]
+    go = view._menu(canvas.rungs[row].key).actions()[0]
+    assert go.text() == "Go to RTP stream"
+    go.trigger()
+    assert window.navigation.value() == "streams" and window.stream_view.table.chosen() == [0]
+
+
+def test_an_invalid_edit_keeps_its_message_marked(window):
+    view = _calls(window)
+    view.now.opened.emit(1)
+    window.editor.set_field("IP", "ttl", "nonsense")
+    view.now.clicked.emit(0)
+    assert window.current_index == view.now.canvas.current == 1
+
+
+def test_a_wide_call_scrolls_sideways(app, tmp_path):
+    hosts = [f"10.0.{n}.1" for n in range(10)]
+    packets = []
+    for a, b in zip(hosts, hosts[1:]):
+        packet = call_packets()[0].copy()
+        packet["IP"].src, packet["IP"].dst = a, b
+        packets.append(packet)
+    path = str(tmp_path / "wide.pcap")
+    wrpcap(path, packets)
+    window = MainWindow()
+    window.resize(1000, 700)
+    window.show()
+    window.open_file(path)
+    view = _calls(window)
+    view.mode.set_value("both")
+    app.processEvents()
+    assert view.width() < 1000
+    bars = [ladder.scroll.horizontalScrollBar() for ladder in (view.now, view.captured)]
+    assert bars[0].maximum() > 0 and bars[0].value() == 0
+    view.now.moved.emit(8)  # the arrow is brought into view
+    assert bars[0].value() == bars[1].value() == view.now.heads.offset > 0
+    window.grab()
 
 
 def test_editing_a_whole_call_shows_in_the_comparison(window):
     view = _calls(window)
-    view.now.clicked.emit(0)
+    view.now.opened.emit(0)
     window.editor.header_table.item(2, 1).setText("renamed")
     window.apply_bar.set_scope("conversation")
     window._refresh_pending()

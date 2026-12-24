@@ -4,9 +4,10 @@ how it was captured if wanted."""
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QMenu, QPushButton, QVBoxLayout, QWidget
 
 from packetbender.core.calls import Analysis, Difference, call_steps, pair_calls, summarize
+from packetbender.gui import theme
 from packetbender.gui.ladder import Ladder, Rung
 from packetbender.gui.widgets import ChangeList, Choice, ListTable, label
 
@@ -19,7 +20,8 @@ def clock(seconds: float) -> str:
 
 
 class CallView(QWidget):
-    packet_requested = pyqtSignal(int)
+    packet_chosen = pyqtSignal(int)
+    packet_requested = pyqtSignal(int)  # to edit it
     stream_requested = pyqtSignal(int)  # a packet of the stream
     filter_requested = pyqtSignal(str)  # a Call-ID
 
@@ -63,10 +65,14 @@ class CallView(QWidget):
         ladders.addWidget(self.captured_box, 1)
         ladders.addWidget(self.now_box, 1)
         layout.addLayout(ladders, 1)
+        hint = label("Double-click to edit. Right-click an RTP stream to go to it.", "muted")
+        hint.setContentsMargins(14, 0, 14, 4)
+        layout.addWidget(hint)
         # Side by side, both scroll as one.
-        a, b = self.captured.scroll.verticalScrollBar(), self.now.scroll.verticalScrollBar()
-        a.valueChanged.connect(b.setValue)
-        b.valueChanged.connect(a.setValue)
+        for bar in ("verticalScrollBar", "horizontalScrollBar"):
+            a, b = getattr(self.captured.scroll, bar)(), getattr(self.now.scroll, bar)()
+            a.valueChanged.connect(b.setValue)
+            b.valueChanged.connect(a.setValue)
         self._show_mode()
 
     def _ladder(self, title: str) -> tuple[QWidget, Ladder]:
@@ -80,6 +86,9 @@ class CallView(QWidget):
         box.heading = heading
         ladder = Ladder(f"Call, {title.lower()}")
         ladder.clicked.connect(self._on_clicked)
+        ladder.moved.connect(self._on_moved)
+        ladder.opened.connect(self._on_opened)
+        ladder.menu_requested.connect(self._show_menu)
         layout.addWidget(ladder, 1)
         return box, ladder
 
@@ -207,23 +216,54 @@ class CallView(QWidget):
         self._show_call()
 
     def set_current(self, position: int | None) -> None:
-        """Mark the packet that's open in the editor."""
+        """Mark the message or stream that the current packet belongs to."""
         key = None if position is None else next(
-            (i for i, s in enumerate(self._steps) if s.streams is None and s.after == position),
+            (i for i, s in enumerate(self._steps) if s.after == position or (
+                s.streams and s.streams[1] and position in s.streams[1].positions)),
             None,
         )
         self.now.set_current(key)
         self.captured.set_current(key)
 
     # Actions -----------------------------------------------------------
-    def _on_clicked(self, key: int) -> None:
+    def _position(self, key: int) -> int | None:
+        """The message, or a stream's first packet. None if it was removed."""
         step = self._steps[key]
         if step.streams:
-            stream = step.streams[1]
-            if stream is not None:
-                self.stream_requested.emit(stream.positions[0])
-        elif step.after is not None:
-            self.packet_requested.emit(step.after)
+            return step.streams[1].positions[0] if step.streams[1] else None
+        return step.after
+
+    def _on_clicked(self, key: int) -> None:
+        self.now.mark(key)
+        self.captured.mark(key)
+        if self._position(key) is not None:
+            self.packet_chosen.emit(self._position(key))
+
+    def _on_moved(self, key: int) -> None:
+        self.now.set_current(key)
+        self.captured.set_current(key)
+        self._on_clicked(key)
+
+    def _on_opened(self, key: int) -> None:
+        if self._position(key) is not None:
+            self.packet_requested.emit(self._position(key))
+
+    def _show_menu(self, key: int, where) -> None:
+        self._on_clicked(key)
+        self._menu(key).exec(where)
+
+    def _menu(self, key: int) -> QMenu:
+        position, is_stream = self._position(key), bool(self._steps[key].streams)
+        menu = QMenu(self)
+        if is_stream:
+            go = menu.addAction("Go to RTP stream")
+            go.setEnabled(position is not None)
+            go.triggered.connect(lambda: self.stream_requested.emit(position))
+        edit = menu.addAction("Edit first packet" if is_stream else "Edit")
+        edit.setIcon(theme.icon("edit"))
+        edit.setEnabled(position is not None)
+        edit.triggered.connect(lambda: self.packet_requested.emit(position))
+        return menu
 
     def _filter(self) -> None:
         was, now = self._pairs[self.table.currentRow()]

@@ -289,6 +289,7 @@ class MainWindow(QMainWindow):
         packets_page = QWidget()
         self.view_stack.addWidget(packets_page)
         self.call_view = CallView()
+        self.call_view.packet_chosen.connect(self._choose_from_view)
         self.call_view.packet_requested.connect(self._open_from_view)
         self.call_view.stream_requested.connect(self._open_stream)
         self.call_view.filter_requested.connect(
@@ -921,6 +922,15 @@ class MainWindow(QMainWindow):
         view.show_analysis(self._captured_analysis, self._analysis, modified)
         if view is self.call_view:
             view.set_current(self.current_index)
+
+    def _choose_from_view(self, position: int) -> None:
+        """Make a packet the current one, without opening the editor."""
+        if self.current_index != position:
+            self._go_to(position)
+        if self.current_index == position:
+            self.packet_table.highlight([position])
+        else:
+            self.call_view.set_current(self.current_index)
 
     def _open_from_view(self, position: int) -> None:
         self._open_editor(position)

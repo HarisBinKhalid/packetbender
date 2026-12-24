@@ -44,7 +44,8 @@ value.
     port is on the opposite end.
 - **Calls view**: each call as a ladder diagram, next to how it was captured
   if you like. Changed, added and deleted messages are marked, with a summary of
-  what changed. Click a message to edit it.
+  what changed. Double-click a message to edit it, or right-click an RTP stream
+  to go to it.
 - **RTP streams view**: loss, jitter, codec and a timeline for each stream,
   before and after your edits. Tick several streams, or use Shift+click and
   Ctrl+click, to compare them. **Edit stream** changes the whole stream at once:

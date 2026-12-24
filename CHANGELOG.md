@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Right-click a value in the packet editor** to show only, or hide, packets with that value, on its own or on top of the current filter, or to add it as a column. The packet list's menu can filter by any column in the same way.
 - Every header field the editor shows can be used in filters, such as `ip.id`, `tcp.flags`, `vlan.vlan` and `arp.op`, as can the SIP start line and every type of SDP line.
 - A navigation bar at the side for Packets, Calls and RTP streams, replacing the buttons above the list. It also has a Features page, a Versions page and the version number.
-- **Calls view**: every call in the capture with its status and length, drawn as a ladder diagram of its messages and RTP streams. Click a message to edit it.
+- **Calls view**: every call in the capture with its status and length, drawn as a ladder diagram of its messages and RTP streams, which scrolls sideways when there are many hosts. Double-click a message to edit it, or right-click a stream to go to it.
 - **RTP streams view**: codec, loss, jitter and other figures for each stream, a timeline, and its packets.
 - **Before and after**: calls and streams are compared with how they were captured. Changed, added and deleted messages are marked, with a summary of what changed and in how many packets. Calls can be shown side by side.
 - **Edit a whole RTP stream**: SSRC, payload type, first sequence number and timestamp, closing gaps, addresses and ports. Replace the audio with silence or a WAV file (PCMU and PCMA), or with the audio of another stream of the same codec. PCMU and PCMA can be converted to each other.
