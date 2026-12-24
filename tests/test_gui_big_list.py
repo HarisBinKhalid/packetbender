@@ -6,8 +6,8 @@ from scapy.packet import Raw
 from scapy.utils import wrpcap
 
 from packetbender.gui import main_window
+from packetbender.gui.columns import standard
 from packetbender.gui.main_window import MainWindow
-from packetbender.gui.packet_table import COLUMN_DEFS
 
 
 @pytest.fixture(scope="module")
@@ -30,8 +30,10 @@ def window(app, capture):
     return w
 
 
-def _column(key):
-    return next(i for i, c in enumerate(COLUMN_DEFS) if c[0] == key)
+def _column(window, key):
+    if window.packet_table.column_index(key) < 0:
+        window.packet_table.add_column(standard(key))
+    return window.packet_table.column_index(key)
 
 
 def test_only_rows_that_are_shown_are_worked_out(window):
@@ -41,7 +43,7 @@ def test_only_rows_that_are_shown_are_worked_out(window):
 def test_sorting_keeps_the_selection(window):
     table = window.packet_table
     table.highlight([10, 20])
-    table.sortByColumn(_column("src_port"), Qt.SortOrder.DescendingOrder)
+    table.sortByColumn(_column(window, "src_port"), Qt.SortOrder.DescendingOrder)
     assert table.selected_positions() == [10, 20]
     ports = [window.model.records[p].head.sport for p in table.shown_positions()]
     assert ports == sorted(ports, reverse=True)
@@ -53,7 +55,7 @@ def test_sorting_keeps_the_selection(window):
 
 def test_filtering_a_sorted_list(window):
     table = window.packet_table
-    table.sortByColumn(_column("src_port"), Qt.SortOrder.DescendingOrder)
+    table.sortByColumn(_column(window, "src_port"), Qt.SortOrder.DescendingOrder)
     window._filter_by("ip.src == 10.0.3.1")
     shown = table.shown_positions()
     assert set(shown) == set(range(3, 3000, 7))

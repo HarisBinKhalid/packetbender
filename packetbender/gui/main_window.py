@@ -38,11 +38,17 @@ from packetbender import __version__
 from packetbender.core import rtp_tools
 from packetbender.core.calls import analyse
 from packetbender.core.edits import apply_changes, diff_records, would_change
-from packetbender.core.packet_filter import CaptureIndex, quote, sip_header_names
+from packetbender.core.packet_filter import (
+    CaptureIndex,
+    FilterError,
+    parse,
+    quote,
+    sip_header_names,
+)
 from packetbender.core.pcap_model import PcapModel, uncollected
 from packetbender.core.sdp_sync import apply_sdp, plan_sdp
 from packetbender.core.tcp_stream import message_positions, settle
-from packetbender.gui import theme
+from packetbender.gui import columns, theme
 from packetbender.gui.apply_bar import (
     SCOPE_ALL,
     SCOPE_CONVERSATION,
@@ -55,7 +61,7 @@ from packetbender.gui.filter_bar import FilterBar
 from packetbender.gui.info_pages import FeaturesPage, VersionsPage
 from packetbender.gui.navigation import Navigation
 from packetbender.gui.packet_editor import PacketEditor
-from packetbender.gui.packet_table import COLUMN_DEFS, PacketTable
+from packetbender.gui.packet_table import Cancelled, PacketTable, RecordView
 from packetbender.gui.stream_view import StreamView
 from packetbender.gui.widgets import label, picture, set_state
 
@@ -75,32 +81,9 @@ FEATURES, VERSIONS = "features", "versions"
 QUICK_CHECK_S = 0.15
 
 
-class _Cancelled(Exception):
-    pass
-
-
-class _View:
-    """A packet as filters see it (see ``PacketView``), working out only what
-    a filter asks for."""
-    __slots__ = ("record", "position", "_source")
-
-    def __init__(self, record, position: int, source) -> None:
-        self.record, self.position, self._source = record, position, source
-
-    @property
-    def summary(self) -> "_View":
-        return self
-
-    def __getitem__(self, key: str):
-        if key == "modified":
-            return self.record.differs
-        return self.record.length if key == "length" else self.record.summary()[key]
-
-    def text(self) -> str:
-        """Everything in the row and the payload, in lower case."""
-        source, position = self._source, self.position
-        row = " ".join(source.text(position, column[0]) for column in COLUMN_DEFS)
-        return f"{row} {self.record.searchable_text()}".lower()
+def _as_text(text: str) -> str:
+    """A filter that searches for text, even if it looks like something else."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 class MainWindow(QMainWindow):
@@ -334,9 +317,24 @@ class MainWindow(QMainWindow):
         self.chip_row.setContentsMargins(14, 0, 14, 0)
         self.chip_row.setSpacing(6)
         self.chip_group = QButtonGroup(self)
-        list_layout.addLayout(self.chip_row)
+        below = QHBoxLayout()
+        below.setContentsMargins(0, 0, 14, 0)
+        below.addLayout(self.chip_row, 1)
+        self.columns_btn = QToolButton()
+        self.columns_btn.setText("Columns  ▾")
+        self.columns_btn.setToolTip("Add, change or remove columns")
+        self.columns_btn.clicked.connect(lambda: self.packet_table.show_column_menu(
+            self.columns_btn.mapToGlobal(self.columns_btn.rect().bottomLeft())
+        ))
+        below.addWidget(self.columns_btn)
+        list_layout.addLayout(below)
 
         self.packet_table = PacketTable()
+        self.packet_table.set_columns(columns.load(self.settings.value("columns")))
+        self.packet_table.columns_changed.connect(self._remember_columns)
+        self.packet_table.proxy.progress = lambda: self._progress(
+            "Sorting", "Looked at {:,} packets…"
+        )
         self.packet_table.selection_changed.connect(self._on_selection_changed)
         self.packet_table.open_requested.connect(self._open_editor)
         self.packet_table.menu_requested.connect(self._show_packet_menu)
@@ -360,6 +358,7 @@ class MainWindow(QMainWindow):
 
         self.editor = PacketEditor()
         self.editor.edited.connect(self._on_edited)
+        self.editor.value_menu_requested.connect(self._show_value_menu)
         self.editor.close_requested.connect(self._close_editor)
         self.editor.message_start_requested.connect(self._open_message_start)
         self.apply_bar = self.editor.apply_bar
@@ -418,7 +417,7 @@ class MainWindow(QMainWindow):
         try:
             with self._progress("Opening capture", "Read {:,} packets…") as on_progress:
                 self.model.load(path, on_progress)
-        except _Cancelled:
+        except Cancelled:
             self.status.showMessage("Opening was cancelled")
             return False
         except Exception as exc:  # noqa: BLE001 - surface any parse error to the user
@@ -460,7 +459,7 @@ class MainWindow(QMainWindow):
     def _progress(self, title: str, message: str):
         """A dialog that appears only if the work turns out to be slow.
         Yields a function to call with the count so far, which raises
-        _Cancelled once the user cancels."""
+        Cancelled once the user cancels."""
         dialog = QProgressDialog(message.format(0), "Cancel", 0, 0, self)
         dialog.setWindowTitle(title)
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
@@ -475,7 +474,7 @@ class MainWindow(QMainWindow):
                 dialog.setLabelText(message.format(count))
                 QApplication.processEvents()
                 if dialog.wasCanceled():
-                    raise _Cancelled
+                    raise Cancelled
 
         try:
             yield update
@@ -610,6 +609,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         if self._confirm_leaving():
             self.settings.setValue("geometry", self.saveGeometry())
+            self._remember_columns()  # their widths may have changed
             event.accept()
         else:
             event.ignore()
@@ -624,7 +624,7 @@ class MainWindow(QMainWindow):
         try:
             with self._progress("Updating TCP connections", "Updated {:,} packets…") as progress:
                 records, extra = settle(self.model.records, records, progress)
-        except _Cancelled:
+        except Cancelled:
             self.status.showMessage("Cancelled. No packets were changed.")
             return False
         except Exception as exc:  # noqa: BLE001 - scapy raises many types
@@ -745,7 +745,9 @@ class MainWindow(QMainWindow):
         self.editor.write_to(after)
         after.apply_edits()
         after.encode()  # some invalid values only fail here
-        return after, diff_records(before, after)
+        changes = diff_records(before, after)
+        after.release()  # so automatic lengths and checksums are read back
+        return after, changes
 
     def _scope_positions(self) -> list[int]:
         scope = self.apply_bar.scope()
@@ -810,7 +812,7 @@ class MainWindow(QMainWindow):
                         changed += 1
                     if i % 100 == 99:
                         on_progress(i + 1)
-        except _Cancelled:
+        except Cancelled:
             self.status.showMessage("Cancelled. No packets were changed.")
             return False
         except Exception as exc:  # noqa: BLE001 - scapy raises many types
@@ -965,7 +967,7 @@ class MainWindow(QMainWindow):
                     bodies = plan_sdp(records, call, stream, edit)
                     records = apply_sdp(records, bodies)
                     changed += len(bodies)
-        except _Cancelled:
+        except Cancelled:
             self.status.showMessage("Cancelled. No packets were changed.")
             return
         except Exception as exc:  # noqa: BLE001 - scapy raises many types
@@ -1005,6 +1007,91 @@ class MainWindow(QMainWindow):
         self.filter_bar.set_text(text)
         self.filter_bar.submit()
 
+    def _remember_columns(self) -> None:
+        self.settings.setValue("columns", columns.dump(self.packet_table.columns()))
+
+    # Filtering by a value ----------------------------------------------
+    def _add_value_actions(self, menu: QMenu, position: int, field: str, text: str,
+                           how: str = "==") -> None:
+        """Ways to filter by something in the packet at ``position``. An
+        empty ``field`` searches for the text anywhere."""
+        wanted = f"{field} {how} {quote(text)}" if field else _as_text(text)
+        view = self.packet_table.source.view(position)
+        try:
+            found = parse(wanted, self.filter_bar.edit.index)
+            works = found is not None and found.matches(view)
+        except FilterError:
+            works = False
+        current = self.filter_bar.text().strip() if self._filter else ""
+        if current and not self._filter.is_expression:
+            current = _as_text(current)
+        shown = menu.fontMetrics().elidedText(
+            " ".join(text.split()) or "(empty)", Qt.TextElideMode.ElideMiddle, 240
+        ).replace("&", "&&")
+        actions = [(f"Show only packets with {shown}", wanted, False),
+                   (f"Hide packets with {shown}", f"not {wanted}", False)]
+        if current:
+            actions += [("Also require it, with the current filter", f"({current}) and {wanted}",
+                         True),
+                        ("Also hide it, with the current filter",
+                         f"({current}) and not {wanted}", True)]
+        for title, expression, keep_chip in actions:
+            action = menu.addAction(theme.icon("filter"), title)
+            action.setEnabled(works)
+            action.triggered.connect(
+                lambda _on, e=expression, k=keep_chip: self._filter_with(e, k)
+            )
+
+    def _filter_with(self, text: str, keep_chip: bool) -> None:
+        self.navigation.set_value(PACKETS)
+        if not keep_chip:
+            self._chip = ""
+        self.filter_bar.set_text(text)
+        self.filter_bar.submit()
+
+    def _add_column_action(self, menu: QMenu, field: str, title: str) -> None:
+        column = columns.make_column(field, title) if field else None
+        if column is None:
+            return
+        table = self.packet_table
+        at, name = table.column_index(column.key), title.replace("&", "&&")
+        if at < 0:
+            action = menu.addAction(theme.icon("plus"), f"Add “{name}” as a column")
+            action.triggered.connect(lambda: self._add_column(column))
+        else:
+            action = menu.addAction(theme.icon("close"), f"Remove the “{name}” column")
+            action.setEnabled(len(table.source.columns) > 1)
+            action.triggered.connect(lambda: table.remove_column(at))
+
+    def _add_column(self, column) -> None:
+        self.navigation.set_value(PACKETS)
+        self.packet_table.add_column(column)
+        self.status.showMessage(
+            f"Added the “{column.title}” column. Right-click its header to change or remove it."
+        )
+
+    def _show_value_menu(self, value, where, menu: QMenu | None) -> None:
+        self._value_menu(value, menu).exec(where)
+
+    def _value_menu(self, value, menu: QMenu | None = None) -> QMenu:
+        """For a value in the editor."""
+        if menu is None:
+            menu = QMenu(self)
+            copy_value = menu.addAction(theme.icon("copy"), "Copy value")
+            copy_value.triggered.connect(lambda: QApplication.clipboard().setText(value.text))
+        part = value.selection
+        if part.strip() and part != value.text and "\u2029" not in part:
+            menu.addSeparator()
+            # Searching everywhere covers bodies and payloads.
+            self._add_value_actions(menu, self.current_index, value.field, part, "contains")
+        elif value.field:
+            menu.addSeparator()
+            self._add_value_actions(menu, self.current_index, value.field, value.text)
+        if value.field:
+            menu.addSeparator()
+            self._add_column_action(menu, value.field, value.title)
+        return menu
+
     def _set_chip(self, chip: str) -> None:
         self._chip = chip
         self._run_filter()
@@ -1019,12 +1106,12 @@ class MainWindow(QMainWindow):
                 with self._progress("Filtering", "Checked {:,} packets…") as progress:
                     for p, record in enumerate(self.model.records):
                         if self._chip_matches(record) and (
-                            chip_only or passes(_View(record, p, source))
+                            chip_only or passes(RecordView(record, p, source))
                         ):
                             visible.add(p)
                         if p % 5000 == 4999:
                             progress(p + 1)
-            except _Cancelled:
+            except Cancelled:
                 self._filter, self._chip, visible = None, "", None
                 self.filter_bar.set_text("")
                 self.status.showMessage("Filtering was cancelled")
@@ -1044,14 +1131,14 @@ class MainWindow(QMainWindow):
         try:
             with self._progress("Filtering", "Checked {:,} packets…") as progress:
                 for p, record in enumerate(self.model.records):
-                    if self._chip_matches(record) and found.matches(_View(record, p, source)):
+                    if self._chip_matches(record) and found.matches(RecordView(record, p, source)):
                         return True
                     if p % 1000 == 999:
                         if thorough:
                             progress(p + 1)
                         elif time.monotonic() - started > QUICK_CHECK_S:
                             return None
-        except _Cancelled:
+        except Cancelled:
             return None
         return False
 
@@ -1092,7 +1179,10 @@ class MainWindow(QMainWindow):
             self.chip_row.addWidget(button)
         self.chip_row.addStretch()
 
-    def _show_packet_menu(self, position: int, key: str, where) -> None:
+    def _show_packet_menu(self, position: int, column: int, where) -> None:
+        self._packet_menu(position, column).exec(where)
+
+    def _packet_menu(self, position: int, column: int) -> QMenu:
         targets = self._target_positions(position)
         source = self.packet_table.source
         menu = QMenu(self)
@@ -1114,11 +1204,16 @@ class MainWindow(QMainWindow):
             add("Open this call as a diagram", lambda: self._open_call(position))
         if self._analysis.around(position)[0] == "stream":
             add("Open this RTP stream", lambda: self._open_stream(position))
-        value = source.text(position, key)
-        if key in ("src", "dst", "src_port", "dst_port") and value:
-            field = "ip.addr" if key in ("src", "dst") else "port"
-            add(f"Show only packets with {value}",
-                lambda: self._filter_by(f"{field} == {value}"), "filter")
+        shown = source.columns[column]
+        field = columns.STANDARD[shown.key][3] if shown.key in columns.STANDARD else shown.key
+        value = source.column_text(position, column).split(",  ")[0]
+        if field and value and shown.key != "index":
+            if not menu.actions()[-1].isSeparator():
+                menu.addSeparator()
+            self._add_value_actions(menu, position, field, value)
+        if shown.key in ("src", "dst") and value:
+            add(f"Show packets to and from {value}",
+                lambda: self._filter_by(f"ip.addr == {value}"), "filter")
         if not menu.actions()[-1].isSeparator():
             menu.addSeparator()
         many = f" {len(targets):,} packets" if len(targets) > 1 else ""
@@ -1127,7 +1222,7 @@ class MainWindow(QMainWindow):
             any(self.model.records[p].differs
                 for p in message_positions(self.model.records, targets)))
         add(f"Delete{many}", lambda: self._delete_selected(position), "trash")
-        menu.exec(where)
+        return menu
 
     # ------------------------------------------------------------------
     # Keeping the chrome in sync
@@ -1151,7 +1246,7 @@ class MainWindow(QMainWindow):
                     if old is not new:
                         self._header_names |= sip_header_names(new)
             self._indexed_records = records
-            views = (_View(r, p, table.source) for p, r in enumerate(records))
+            views = (RecordView(r, p, table.source) for p, r in enumerate(records))
             self.filter_bar.set_index(CaptureIndex(views, self._header_names))
             self._show_view_counts()
             self._refresh_views()

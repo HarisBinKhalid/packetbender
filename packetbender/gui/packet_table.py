@@ -9,6 +9,7 @@ filtered; use ``position_at_row`` / ``row_of`` to convert.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from PyQt6.QtCore import (
@@ -23,24 +24,10 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QAction, QColor
 from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QTableView
 
+from packetbender.core.packet_filter import NUMBER, show_values
 from packetbender.gui import theme
+from packetbender.gui.columns import STANDARD, Column, ColumnDialog, default_columns, standard
 from packetbender.gui.widgets import BadgeDelegate
-
-# (summary dict key, header label, visible by default, is numeric, width).
-COLUMN_DEFS = (
-    ("index", "#", True, True, 66),
-    ("time", "Time", True, True, 88),
-    ("src", "Source", True, False, 116),
-    ("dst", "Destination", True, False, 116),
-    ("src_port", "Src Port", False, True, 80),
-    ("dst_port", "Dst Port", False, True, 80),
-    ("ttl", "TTL", False, True, 60),
-    ("proto", "Protocol", True, False, 92),
-    ("length", "Length", True, True, 68),
-    ("info", "Info", True, False, 90),
-)
-_KEYS = [c[0] for c in COLUMN_DEFS]
-
 
 def _format_time(timestamp: float) -> str:
     """Date and time in the local zone. Windows can't convert timestamps
@@ -54,12 +41,41 @@ def _format_time(timestamp: float) -> str:
     return when.strftime("%Y-%m-%d %H:%M:%S.%f") + zone
 
 
+class Cancelled(Exception):
+    """Raised by progress callbacks once the user cancels."""
+
+
+class RecordView:
+    """A packet as filters and columns see it (see ``PacketView``), working
+    out only what they ask for."""
+    __slots__ = ("record", "position", "_source")
+
+    def __init__(self, record, position: int, source) -> None:
+        self.record, self.position, self._source = record, position, source
+
+    @property
+    def summary(self) -> "RecordView":
+        return self
+
+    def __getitem__(self, key: str):
+        if key == "modified":
+            return self.record.differs
+        return self.record.length if key == "length" else self.record.summary()[key]
+
+    def text(self) -> str:
+        """Everything in the standard columns and the payload, in lower case."""
+        row = " ".join(self._source.text(self.position, key) for key in STANDARD)
+        return f"{row} {self.record.searchable_text()}".lower()
+
+
 class PacketTableModel(QAbstractTableModel):
     """Works out a row only when it's shown, so size hardly matters."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.records: list = []
+        self.columns = default_columns()
+        self._fields = [c.field for c in self.columns]
         self._start_time = 0.0
         self._forget()
 
@@ -78,7 +94,7 @@ class PacketTableModel(QAbstractTableModel):
             self._forget()
             if changed:
                 self.dataChanged.emit(
-                    self.index(changed[0], 0), self.index(changed[-1], len(COLUMN_DEFS) - 1)
+                    self.index(changed[0], 0), self.index(changed[-1], len(self.columns) - 1)
                 )
             return
         self.beginResetModel()
@@ -86,6 +102,25 @@ class PacketTableModel(QAbstractTableModel):
         self._forget()
         self._start_time = records[0].time if records else 0.0
         self.endResetModel()
+
+    def set_columns(self, columns: list[Column]) -> None:
+        self.beginResetModel()
+        self.columns = columns
+        self._fields = [c.field for c in columns]  # looking them up is slow
+        self._summaries.clear()
+        self.endResetModel()
+
+    def view(self, position: int) -> RecordView:
+        return RecordView(self.records[position], position, self)
+
+    def column_text(self, position: int, column: int) -> str:
+        field = self._fields[column]
+        if field is None:
+            return self.text(position, self.columns[column].key)
+        known = self.summary(position)
+        if field.name not in known:
+            known[field.name] = show_values(field, self.view(position))
+        return known[field.name]
 
     def summary(self, position: int) -> dict:
         found = self._summaries.get(position)
@@ -122,10 +157,19 @@ class PacketTableModel(QAbstractTableModel):
 
     def sort_key(self, column: int):
         """A function from a position to what it's sorted by."""
-        key = COLUMN_DEFS[column][0]
+        key, field = self.columns[column].key, self._fields[column]
         records = self.records
         if key == "index":
             return None
+        if field is not None:
+            is_number = field.kind == NUMBER
+
+            def by_field(position: int):
+                values = field.values(RecordView(records[position], position, self))
+                if not values:
+                    return (0,)  # before every value
+                return (1, values[0] if is_number else str(values[0]).lower())
+            return by_field
         if key in ("time", "length"):
             return lambda p: getattr(records[p], key)
         if key in ("proto", "info"):
@@ -144,13 +188,17 @@ class PacketTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.records)
 
     def columnCount(self, parent=QModelIndex()) -> int:  # noqa: N802
-        return 0 if parent.isValid() else len(COLUMN_DEFS)
+        return 0 if parent.isValid() else len(self.columns)
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
         if orientation != Qt.Orientation.Horizontal:
             return None
         if role == Qt.ItemDataRole.DisplayRole:
-            return COLUMN_DEFS[section][1]
+            return self.columns[section].title
+        if role == Qt.ItemDataRole.ToolTipRole:
+            field = self._fields[section]
+            return (f"{field.description} ({field.name})\n" if field else "") + (
+                "Click to sort, drag to move, right-click to change")
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         return None
@@ -158,10 +206,11 @@ class PacketTableModel(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
-        position, key = index.row(), COLUMN_DEFS[index.column()][0]
+        position, column = index.row(), index.column()
+        key = self.columns[column].key
         modified = self.records[position].differs
         if role == Qt.ItemDataRole.DisplayRole:
-            text = self.text(position, key)
+            text = self.column_text(position, column)
             return f"{text}  ●" if key == "index" and modified else text
         if role == Qt.ItemDataRole.ForegroundRole:
             if key == "index" and modified:
@@ -175,6 +224,8 @@ class PacketTableModel(QAbstractTableModel):
                 return _format_time(self.records[position].time)
             if key == "info":
                 return self.summary(position)["info"] or None
+            if self._fields[column] is not None:
+                return self.column_text(position, column) or None
         return None
 
 
@@ -188,11 +239,14 @@ class PacketProxy(QAbstractProxyModel):
 
     The filter isn't re-evaluated after edits, so changing the very value you
     filtered by doesn't make the packets vanish from under you."""
+    sort_cancelled = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.visible: set[int] | None = None
-        self._order = (0, Qt.SortOrder.AscendingOrder)
+        # The column sorted by, or None for the order of the capture.
+        self._order: tuple[Column | None, Qt.SortOrder] = (None, Qt.SortOrder.AscendingOrder)
+        self.progress = nullcontext  # opens a progress dialog, if work turns out slow
         self._positions = range(0)  # by row
         self._rows: dict[int, int] | None = None  # by position, made when needed
 
@@ -203,7 +257,14 @@ class PacketProxy(QAbstractProxyModel):
         source.dataChanged.connect(self._on_changed)
 
     def _on_reset(self) -> None:
-        self._arrange()
+        self._positions, self._rows = range(0), None  # while a dialog may be shown
+        if self.sorted_by()[0] < 0:  # that column is gone
+            self._order = (None, Qt.SortOrder.AscendingOrder)
+        try:
+            self._arrange()
+        except Cancelled:
+            self._order = (None, Qt.SortOrder.AscendingOrder)
+            self._arrange()
         self.endResetModel()
 
     def _on_changed(self, _first, _last) -> None:
@@ -219,10 +280,17 @@ class PacketProxy(QAbstractProxyModel):
         if self.visible is not None:
             positions = sorted(p for p in self.visible if p < len(positions))
         column, order = self._order
-        key = source.sort_key(column)
+        at = next((i for i, c in enumerate(source.columns) if c is column), None)
+        key = None if at is None else source.sort_key(at)
         descending = order == Qt.SortOrder.DescendingOrder
         if key is not None:
-            positions = sorted(positions, key=key, reverse=descending)
+            keys = {}
+            with self.progress() as progress:
+                for done, position in enumerate(positions, 1):
+                    keys[position] = key(position)
+                    if progress is not None and done % 1000 == 0:
+                        progress(done)
+            positions = sorted(positions, key=keys.__getitem__, reverse=descending)
         elif descending:
             positions = positions[::-1]
         self._positions, self._rows = positions, None
@@ -230,21 +298,37 @@ class PacketProxy(QAbstractProxyModel):
     def set_visible(self, positions: set[int] | None) -> None:
         self.beginResetModel()
         self.visible = positions
-        self._arrange()
-        self.endResetModel()
+        self._on_reset()
 
     def sort(self, column: int, order=Qt.SortOrder.AscendingOrder) -> None:
-        if (column, order) == self._order:
+        columns, before = self.sourceModel().columns, self._order
+        wanted = (columns[column] if 0 <= column < len(columns) else None, order)
+        if wanted[0] is before[0] and order == before[1]:
             return
+        shown = self._positions
+        self._order = wanted
+        try:
+            self._arrange()
+        except Cancelled:
+            self._order = before
+            self.sort_cancelled.emit()
+            return
+        # Views may only see the new order between the two signals.
+        arranged, self._positions, self._rows = self._positions, shown, None
         self.layoutAboutToBeChanged.emit()
         old = self.persistentIndexList()
-        moved = [(self._positions[i.row()], i.column()) for i in old]
-        self._order = (column, order)
-        self._arrange()
+        moved = [(shown[i.row()], i.column()) for i in old]
+        self._positions, self._rows = arranged, None
         self.changePersistentIndexList(
             old, [self.index(self.row_of(p), c) for p, c in moved]
         )
         self.layoutChanged.emit()
+
+    def sorted_by(self) -> tuple[int, Qt.SortOrder]:
+        """The column sorted by, or -1."""
+        column, order = self._order
+        return next((i for i, c in enumerate(self.sourceModel().columns)
+                     if c is column or (column is None and c.key == "index")), -1), order
 
     def position_at(self, row: int) -> int:
         return self._positions[row]
@@ -265,11 +349,11 @@ class PacketProxy(QAbstractProxyModel):
         return 0 if parent.isValid() else len(self._positions)
 
     def columnCount(self, parent=QModelIndex()) -> int:  # noqa: N802
-        return 0 if parent.isValid() else len(COLUMN_DEFS)
+        return 0 if parent.isValid() else len(self.sourceModel().columns)
 
     def index(self, row, column, parent=QModelIndex()):
         if parent.isValid() or not (0 <= row < len(self._positions)
-                                    and 0 <= column < len(COLUMN_DEFS)):
+                                    and 0 <= column < len(self.sourceModel().columns)):
             return QModelIndex()
         return self.createIndex(row, column)
 
@@ -295,7 +379,8 @@ class PacketProxy(QAbstractProxyModel):
 class PacketTable(QTableView):
     selection_changed = pyqtSignal()
     open_requested = pyqtSignal(int)
-    menu_requested = pyqtSignal(int, str, object)  # position, column key, global pos
+    menu_requested = pyqtSignal(int, int, object)  # position, column, global pos
+    columns_changed = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -317,19 +402,25 @@ class PacketTable(QTableView):
         self.verticalHeader().hide()
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.verticalHeader().setDefaultSectionSize(32)
-        self.setItemDelegateForColumn(_KEYS.index("proto"), BadgeDelegate(self))
+        self._badges, self._badge_column = BadgeDelegate(self), -1
 
         header = self.horizontalHeader()
         header.setHighlightSections(False)
         header.setStretchLastSection(True)
+        header.setSectionsMovable(True)
+        header.setMinimumSectionSize(30)
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        header.customContextMenuRequested.connect(self._show_column_menu)
-        for col, (_key, _label, visible, _numeric, width) in enumerate(COLUMN_DEFS):
-            self.setColumnHidden(col, not visible)
-            self.setColumnWidth(col, width)
+        header.customContextMenuRequested.connect(
+            lambda pos: self.show_column_menu(header.mapToGlobal(pos), header.logicalIndexAt(pos))
+        )
+        self._style_columns()
+        header.sectionMoved.connect(self._on_columns_moved)
         # Explicit, because Qt's default indicator is column 0 *descending*.
         header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         self.setSortingEnabled(True)
+        self.proxy.sort_cancelled.connect(
+            lambda: self._show_sorting(), Qt.ConnectionType.QueuedConnection
+        )
 
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_menu)
@@ -407,16 +498,130 @@ class PacketTable(QTableView):
         index = self.indexAt(pos)
         if index.isValid():
             self.menu_requested.emit(
-                self.position_at_row(index.row()), COLUMN_DEFS[index.column()][0],
+                self.position_at_row(index.row()), index.column(),
                 self.viewport().mapToGlobal(pos),
             )
 
-    def _show_column_menu(self, pos) -> None:
+    # Columns -----------------------------------------------------------
+    def columns(self) -> list[Column]:
+        """As they are on screen: in the order they were dragged to, with
+        their current widths."""
+        header, result = self.horizontalHeader(), []
+        for visual in range(header.count()):
+            at = header.logicalIndex(visual)
+            column = self.source.columns[at]
+            if visual < header.count() - 1:  # the last one fills what's left
+                column.width = header.sectionSize(at)
+            result.append(column)
+        return result
+
+    def set_columns(self, columns: list[Column]) -> None:
+        """Show other columns, leaving the selection and scrolling alone."""
+        selected, scroll = self.selected_positions(), self.verticalScrollBar().value()
+        header = self.horizontalHeader()
+        self._quiet = True
+        header.blockSignals(True)
+        for at in range(header.count()):  # undo any dragging
+            header.moveSection(header.visualIndex(at), at)
+        header.blockSignals(False)
+        self.source.set_columns(columns)
+        self._style_columns()
+        self._show_sorting()
+        self.highlight(selected)
+        self.verticalScrollBar().setValue(scroll)
+        self._quiet = False
+        self.columns_changed.emit()
+
+    def _style_columns(self) -> None:
+        for at, column in enumerate(self.source.columns):
+            self.setColumnWidth(at, column.width)
+        if self._badge_column >= 0:
+            self.setItemDelegateForColumn(self._badge_column, None)
+        self._badge_column = self.column_index("proto")
+        if self._badge_column >= 0:
+            self.setItemDelegateForColumn(self._badge_column, self._badges)
+
+    def _show_sorting(self) -> None:
+        at, order = self.proxy.sorted_by()
+        header = self.horizontalHeader()
+        header.blockSignals(True)
+        header.setSortIndicator(at, order)
+        header.blockSignals(False)
+        header.viewport().update()
+
+    def _on_columns_moved(self, *_args) -> None:
+        if not self._quiet:
+            self.columns_changed.emit()
+
+    def column_index(self, key: str) -> int:
+        """Where a column is, or -1."""
+        return next((i for i, c in enumerate(self.source.columns) if c.key == key), -1)
+
+    def add_column(self, column: Column, after: int = -1) -> None:
+        """Next to ``after``, or in front of Info, which fills the rest."""
+        columns = self.columns()
+        if self.column_index(column.key) >= 0:
+            return
+        if after >= 0:
+            place = columns.index(self.source.columns[after]) + 1
+        else:
+            place = len(columns) - (columns[-1].key == "info")
+        self.set_columns([*columns[:place], column, *columns[place:]])
+        self.scrollTo(self.proxy.index(max(self.currentIndex().row(), 0),
+                                       self.column_index(column.key)))
+
+    def remove_column(self, at: int) -> None:
+        gone = self.source.columns[at]
+        self.set_columns([c for c in self.columns() if c is not gone])
+
+    def edit_column(self, at: int | None, after: int = -1) -> None:
+        """Ask what a column should show; None adds one."""
+        old = None if at is None else self.source.columns[at]
+        dialog = ColumnDialog(self, {c.key for c in self.source.columns}, old)
+        if dialog.exec() != ColumnDialog.DialogCode.Accepted:
+            return
+        new = dialog.column()
+        if old is None:
+            self.add_column(new, after)
+            return
+        new.width = max(new.width, old.width)
+        self.set_columns([new if c is old else c for c in self.columns()])
+
+    def show_column_menu(self, where, at: int = -1) -> None:
+        self.column_menu(at).exec(where)
+
+    def column_menu(self, at: int = -1) -> QMenu:
+        """``at`` is the column that was clicked, if any."""
         menu = QMenu(self)
-        for col, (_key, title, *_rest) in enumerate(COLUMN_DEFS):
-            action = QAction(title, menu)
+
+        def add(text: str, slot) -> QAction:
+            action = menu.addAction(text)
+            action.triggered.connect(lambda _checked=False: slot())
+            return action
+
+        only = len(self.source.columns) == 1
+        if at >= 0:
+            title = self.source.columns[at].title.replace("&", "&&")
+            add(f"Change “{title}”…", lambda: self.edit_column(at))
+            add(f"Remove “{title}”", lambda: self.remove_column(at)).setEnabled(not only)
+            menu.addSeparator()
+        add("Add a column…", lambda: self.edit_column(None, at))
+        menu.addSeparator()
+        for key in STANDARD:
+            found = self.column_index(key)
+            action = QAction(standard(key).title, menu)
             action.setCheckable(True)
-            action.setChecked(not self.isColumnHidden(col))
-            action.toggled.connect(lambda checked, c=col: self.setColumnHidden(c, not checked))
+            action.setChecked(found >= 0)
+            action.setEnabled(found < 0 or not only)
+            action.triggered.connect(lambda _on, k=key, f=found: (
+                self.remove_column(f) if f >= 0 else self.add_column(standard(k))
+            ))
             menu.addAction(action)
-        menu.exec(self.horizontalHeader().mapToGlobal(pos))
+        for i, column in enumerate(self.source.columns):
+            if column.key not in STANDARD:
+                action = add(column.title.replace("&", "&&"), lambda i=i: self.remove_column(i))
+                action.setCheckable(True)
+                action.setChecked(True)
+        menu.addSeparator()
+        add("Back to the usual columns", lambda: self.set_columns(default_columns()))
+        return menu

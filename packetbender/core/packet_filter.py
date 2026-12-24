@@ -24,8 +24,10 @@ from itertools import islice
 from typing import Callable
 
 from .decode import TCP_NUMBER, UDP_NUMBER
+from .header_fields import IP_ADDRESS, MAC, NUMBER, TEXT, header_fields
+from .sdp_message import SDP_FIELDS
 
-NUMBER, TEXT, IP_ADDRESS, MAC, FLAG = "number", "text", "ip", "mac", "flag"
+FLAG = "flag"
 
 
 @dataclass
@@ -43,6 +45,7 @@ class Field:
     description: str
     kind: str
     values: Callable[[PacketView], list]
+    is_common: bool = True  # suggested before others
 
 
 def _head(name: str, *protocols: str):
@@ -93,6 +96,11 @@ def _sip_method(view: PacketView) -> list:
         return []
     method = sip.cseq_method() if sip.is_response() else sip.start_line.split(" ", 1)[0]
     return [method] if method else []
+
+
+def _start_line(view: PacketView) -> list:
+    sip = view.record.peek_sip()
+    return [] if sip is None else [sip.start_line]
 
 
 def _sip_status(view: PacketView) -> list:
@@ -159,6 +167,7 @@ FIELDS: dict[str, Field] = {f.name: f for f in (
 
     Field("sip.method", "Request method, also for its responses", TEXT, _sip_method),
     Field("sip.status", "Response code", NUMBER, _sip_status),
+    Field("sip.start_line", "SIP start line", TEXT, _start_line, False),
     Field("sip.call_id", "Call-ID header", TEXT, _header("call_id")),
     Field("sip.from", "From header", TEXT, _header("from")),
     Field("sip.to", "To header", TEXT, _header("to")),
@@ -166,19 +175,43 @@ FIELDS: dict[str, Field] = {f.name: f for f in (
         [v.record.peek_sip().body.decode("utf-8", errors="replace")]
         if v.record.has_sip and v.record.peek_sip().body else []
     )),
-    Field("sdp.connection", "SDP c= line", TEXT, _sdp("c")),
-    Field("sdp.media", "SDP m= line", TEXT, _sdp("m")),
-    Field("sdp.attribute", "SDP a= line", TEXT, _sdp("a")),
+    *(Field(f"sdp.{name}", f"SDP {letter}= line", TEXT, _sdp(letter), letter in "cma")
+      for letter, name in SDP_FIELDS.items()),
 
     Field("rtp.ssrc", "Stream identifier", NUMBER, _rtp("ssrc")),
     Field("rtp.payload_type", "Payload type", NUMBER, _rtp("payload_type")),
     Field("rtp.seq", "Sequence number", NUMBER, _rtp("sequence")),
     Field("rtp.timestamp", "Timestamp", NUMBER, _rtp("timestamp")),
     Field("rtp.marker", "Marker bit", NUMBER, _rtp("marker")),
+    *(Field(f"rtp.{name}", f"RTP {name.replace('_', ' ')}", NUMBER, _rtp(name), False)
+      for name in ("version", "padding", "extension", "csrc_count")),
 
     Field("frame.number", "Packet number", NUMBER, lambda v: [v.position + 1]),
     Field("frame.len", "Packet length in bytes", NUMBER, lambda v: [v.summary["length"]]),
+    *(Field(*field, False) for field in header_fields()),
 )}
+
+
+def header_field_name(header: str) -> str:
+    """What filters call a SIP header, or "" if it can't have a name."""
+    key = header.strip().lower().replace("-", "_")
+    key = next((full for full, short in _COMPACT.items() if short == key), key)
+    return f"sip.{key}" if re.fullmatch(r"\w{2,}", key) else ""
+
+
+def find_field(name: str) -> Field | None:
+    """A field by name. Any SIP header is one, whether or not the capture
+    has it."""
+    name = name.strip().lower()
+    if name not in FIELDS and re.fullmatch(r"sip\.\w{2,}", name):
+        key = name[4:]
+        return Field(name, f"{key.replace('_', '-').title()} header", TEXT, _header(key))
+    return FIELDS.get(name)
+
+
+def show_values(field: Field, view: PacketView) -> str:
+    """A field's values as text, for a column."""
+    return ",  ".join(dict.fromkeys(_show(field, v) for v in field.values(view)))
 
 
 class FilterError(Exception):
@@ -634,15 +667,15 @@ def suggest(text: str, cursor: int, index: CaptureIndex) -> list[Suggestion]:
 
     def rank(name: str) -> tuple:
         last = name.rsplit(".", 1)[-1]
-        return not name.startswith(typed), not last.startswith(typed), name.count("."), name
+        return (not index.fields[name].is_common, not name.startswith(typed),
+                not last.startswith(typed), name.count("."), name)
 
     names = [
         n for n, f in index.fields.items()
         if (n.startswith(typed) if "." in typed else  # "ip." shouldn't offer "sip."
             typed in n or (len(typed) > 2 and typed in f.description.lower()))
     ]
-    if typed:
-        names.sort(key=rank)
+    names.sort(key=rank if typed else lambda n: not index.fields[n].is_common)
     options = [
         (n, index.fields[n].description, index.fields[n].kind == FLAG) for n in names
     ]

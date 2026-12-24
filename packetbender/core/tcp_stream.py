@@ -133,11 +133,11 @@ def link(records: list) -> None:
             if missing > 0:  # cut short by the capture
                 length += missing
             # Options are rarely needed, and slow to take apart.
-            sack = _sack_edges(record._peek()[TCP]) if offset > 0x50 and (
+            sack = _sack_edges(record.peek_packet()[TCP]) if offset > 0x50 and (
                 b"\x05" in data[head.transport + 20:head.start]
             ) else ()
         else:
-            tcp = record._peek()[TCP]
+            tcp = record.peek_packet()[TCP]
             ip = tcp.underlayer
             source, target = (getattr(ip, "src", ""), tcp.sport), (getattr(ip, "dst", ""), tcp.dport)
             seq, ack, syn, acks = tcp.seq, tcp.ack, tcp.flags.S, tcp.flags.A

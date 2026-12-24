@@ -241,3 +241,10 @@ def test_switching_theme_keeps_the_edit_in_progress(window):
     window._toggle_theme()
     assert window.dirty
     assert window.editor.field_item("IP", "src").text(1) == "9.9.9.9"
+
+
+def test_new_checksum_is_shown_after_applying(window):
+    window.editor.set_field("IP", "ttl", "9")
+    window._apply_pending()
+    expected = IP(bytes(window.model.records[0].packet[IP])).chksum
+    assert window.editor.field_item("IP", "chksum").text(1) == str(expected)

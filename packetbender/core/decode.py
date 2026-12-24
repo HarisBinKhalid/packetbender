@@ -41,7 +41,7 @@ class Head(NamedTuple):
     transport: int  # where the TCP or UDP header starts, or -1
     start: int  # of the payload
     end: int  # of the payload, before any padding
-    network: int = -1  # where the IP header starts, if ``transport`` is known
+    network: int = -1  # where the IP header starts, or -1 if left to Scapy
 
 
 def _name(address: bytes) -> str:
@@ -135,7 +135,7 @@ class Decoder:
                         at, start, end, network)
         if number in _NAMED and number not in self.known:
             return Head(_NAMED[number], _name(src), _name(dst), None, None, ttl, number,
-                        -1, end, end)
+                        -1, end, end, network)
         return None
 
 

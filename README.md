@@ -57,9 +57,12 @@ value.
   length, and SIP messages that span packets are edited as one.
 - **pcapng** files keep their interfaces, comments and name tables.
 - **Undo and redo** everything, or revert packets to how they were captured.
-- **Packet list** with sorting, optional columns (right-click the header),
-  protocol buttons, and a filter bar (see below). Right-click a packet to show only its call, or to duplicate
-  or delete it.
+- **Your own columns**: show any field or SIP header in the packet list. Use the
+  **Columns** button, or right-click a header to change or remove it. Drag
+  headers to reorder them.
+- **Right-click a value in the editor** to filter by it or to add it as a column.
+- **Packet list** with sorting, protocol buttons, and a filter bar (see below).
+  Right-click a packet to show only its call, or to duplicate or delete it.
 - **Layers tab** (every packet): L2-L4 header fields. Lengths and checksums
   are automatic; type a value or untick "Auto" to set one yourself.
 - **SIP, Body, SDP and XML tabs**: edit the start line, add, change or
@@ -139,6 +142,7 @@ matches nothing. A red filter isn't applied.
 | `ip.addr == 10.0.0.1` | Packets to or from an address (`10.0.0.0/24` works too) |
 | `sip.method == INVITE` | INVITE requests and their responses |
 | `sip.call_id contains abc` | Any SIP header, with `_` in place of `-` |
+| `tcp.flags contains R` | Any header field the editor shows |
 | `port >= 5060 and not rtp` | Combine with `and`, `or`, `not` and `( )` |
 | `edited` | Packets you've changed |
 | `any other text` | Packets containing that text anywhere |
@@ -215,6 +219,7 @@ packetbender/
     pcap_model.py             # PCAP load/save + checksum/length recalculation via Scapy
   gui/
     main_window.py            # Files, undo history, filtering; ties the parts together
+    columns.py                 # Packet list columns, and the dialog to choose them
     navigation.py              # Bar at the side
     info_pages.py               # Features and Versions pages
     call_view.py, stream_view.py  # Calls, and RTP streams

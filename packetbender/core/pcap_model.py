@@ -188,7 +188,7 @@ class PacketRecord:
         """Whether ``packet`` is in use, and may hold edits of its own."""
         return self._packet is not None
 
-    def _peek(self):
+    def peek_packet(self):
         """Like ``packet``, without keeping it in memory."""
         return self._dissect() if self._packet is None else self._packet
 
@@ -211,7 +211,7 @@ class PacketRecord:
             linktype = self.linktype
             if self._layer is not None:
                 linktype = {Ether: 1, IP: 228}.get(self._layer, linktype)
-            self._head = _decoder.decode(self.encode(), linktype) or head_from_scapy(self._peek())
+            self._head = _decoder.decode(self.encode(), linktype) or head_from_scapy(self.peek_packet())
         return self._head
 
     @property
@@ -222,7 +222,7 @@ class PacketRecord:
             return self.encode()[head.start:head.end]
         if head.proto in ("ESP", "AH", "SCTP"):
             return b""
-        packet = self._peek()
+        packet = self.peek_packet()
         return bytes(packet[Raw].load) if packet.haslayer(Raw) else b""
 
     @property
@@ -244,7 +244,7 @@ class PacketRecord:
         head = self.head
         if head.transport >= 0 or head.proto == name:
             return head.proto == name
-        return bool(self._peek().haslayer(name))
+        return bool(self.peek_packet().haslayer(name))
 
     def mac_addresses(self) -> list[str]:
         """Source and destination, or nothing if it isn't Ethernet."""
@@ -362,7 +362,7 @@ class PacketRecord:
             if head.proto == "TCP":
                 route += f" [{tcp_flags(self.encode(), head.transport)}]"
             return f"{route} {head.end - head.start} bytes"
-        packet = self._peek()
+        packet = self.peek_packet()
         if head.proto in ("TCP", "UDP"):
             layer = packet[head.proto]
             flags = f" [{layer.flags}]" if head.proto == "TCP" else ""
@@ -554,7 +554,7 @@ class PcapModel:
                 head = _decoder.decode(data, linktype)
                 if head is not None:
                     record._head = head
-                elif layer_class(linktype) is None or type(record._peek()) is Raw:
+                elif layer_class(linktype) is None or type(record.peek_packet()) is Raw:
                     record._layer = _find_layer(data)
                     unrecognized_count += record._layer is None
                 record.kind  # noqa: B018 - found now, while there's a progress bar

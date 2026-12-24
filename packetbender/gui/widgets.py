@@ -6,6 +6,7 @@ from PyQt6.QtCore import (
     QEvent,
     QItemSelection,
     QItemSelectionModel,
+    QPersistentModelIndex,
     QPointF,
     QRectF,
     Qt,
@@ -113,6 +114,8 @@ class ValueDelegate(QStyledItemDelegate):
     lock where a value would be. Edited values stand out until applied."""
 
     ROW_HEIGHT = 34
+    # The box being typed in was right-clicked: it, its index, where.
+    menu_requested = pyqtSignal(object, object, object)
 
     def __init__(self, parent, value_columns: tuple[int, ...]) -> None:
         super().__init__(parent)
@@ -187,6 +190,11 @@ class ValueDelegate(QStyledItemDelegate):
             # applied without having to leave the box first.
             editor.setProperty("before", index.data())
             editor.textEdited.connect(lambda _text: self.commitData.emit(editor))
+            editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            place = QPersistentModelIndex(index)
+            editor.customContextMenuRequested.connect(lambda pos: self.menu_requested.emit(
+                editor, place, editor.mapToGlobal(pos)
+            ))
         return editor
 
     def setEditorData(self, editor, index) -> None:  # noqa: N802 - Qt override

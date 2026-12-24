@@ -65,6 +65,7 @@ packetbender/
     layer_fields.py         # Generic L2-L4 field introspection for ANY scapy packet
     edits.py                 # Diff an edited packet, replay the changes on others
     packet_filter.py          # Filter language (parse, FilterError, suggest)
+    header_fields.py           # Every L2-L4 field, for filters and columns
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
     decode.py, rewrite.py      # Reading and editing the main headers without Scapy
     capture_file.py            # pcap and pcapng readers and writers (byte level)
@@ -75,6 +76,7 @@ packetbender/
     main_window.py            # Files, undo history, filtering, applying edits
     packet_table.py            # Packet list (table model + sort/filter proxy)
     packet_editor.py            # Editor panel; loads and writes back one record
+    columns.py                   # Columns, and the dialog to choose them
     filter_bar.py                # Filter bar: suggestions, mistake highlighting
     apply_bar.py                 # Pending changes, scope and match options, Apply
     call_view.py, ladder.py       # Calls view and its diagram
@@ -159,6 +161,16 @@ whatever scope is chosen; an invalid edit blocks the switch. Filters aren't
 re-evaluated after an edit, so edited packets don't vanish from the list.
 
 `PacketRecord.encode()` remembers the built bytes; `apply_edits()` clears them.
+`peek_packet()` gives the Scapy packet without keeping it in memory. An edited
+record is `release()`d so the editor reads back its new lengths and checksums.
+
+**Columns and filters share field names.** A column is a standard one (`STANDARD`
+in `gui/columns.py`) or any field in `packet_filter.FIELDS`. `header_fields.py`
+adds every Scapy layer field the editor shows, reading common ones from bytes;
+`tests/test_header_fields.py` checks that they equal the editor's values, which
+is what lets a right-click in the editor become a filter or a column. Columns
+are saved as JSON in the settings, so don't rename fields without a reason.
+Never use a column's number across changes; look it up with `column_index(key)`.
 
 ### TCP, calls and streams
 

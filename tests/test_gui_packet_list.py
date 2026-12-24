@@ -6,7 +6,6 @@ from scapy.packet import Raw
 from scapy.utils import rdpcap, wrpcap
 
 from packetbender.gui.main_window import MainWindow
-from packetbender.gui.packet_table import COLUMN_DEFS
 
 INVITE = (
     b"INVITE sip:bob@biloxi.example.com SIP/2.0\r\n"
@@ -46,7 +45,7 @@ def window(app, tmp_path):
 
 
 def _column(window, key):
-    return next(i for i, c in enumerate(COLUMN_DEFS) if c[0] == key)
+    return window.packet_table.column_index(key)
 
 
 def _texts(window, key):
@@ -54,17 +53,13 @@ def _texts(window, key):
     return [table.proxy.index(r, _column(window, key)).data() for r in range(table.row_count())]
 
 
-def test_default_column_visibility(window):
-    default_hidden = {"Src Port", "Dst Port", "TTL"}
-    for col, (_key, label, *_rest) in enumerate(COLUMN_DEFS):
-        assert window.packet_table.isColumnHidden(col) == (label in default_hidden)
+def _titles(window):
+    return [c.title for c in window.packet_table.columns()]
 
 
-def test_column_can_be_shown_and_hidden(window):
-    src_port_col = next(i for i, c in enumerate(COLUMN_DEFS) if c[0] == "src_port")
-    assert window.packet_table.isColumnHidden(src_port_col)
-    window.packet_table.setColumnHidden(src_port_col, False)
-    assert not window.packet_table.isColumnHidden(src_port_col)
+def test_default_columns(window):
+    assert _titles(window) == [
+        "#", "Time", "Source", "Destination", "Protocol", "Length", "Info"]
 
 
 def test_length_column_sorts_numerically_not_lexicographically(window):

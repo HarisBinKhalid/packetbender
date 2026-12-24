@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.6.0] - 2026-12-24
 
 ### Added
+- **Choose your own columns.** Add any field or SIP header to the packet list, change what a column shows or is called, drag columns into order, and remove them. Use the Columns button or right-click a header. Your choice is remembered.
+- **Right-click a value in the packet editor** to show only, or hide, packets with that value, on its own or on top of the current filter, or to add it as a column. The packet list's menu can filter by any column in the same way.
+- Every header field the editor shows can be used in filters, such as `ip.id`, `tcp.flags`, `vlan.vlan` and `arp.op`, as can the SIP start line and every type of SDP line.
 - A navigation bar at the side for Packets, Calls and RTP streams, replacing the buttons above the list. It also has a Features page, a Versions page and the version number.
 - **Calls view**: every call in the capture with its status and length, drawn as a ladder diagram of its messages and RTP streams. Click a message to edit it.
 - **RTP streams view**: codec, loss, jitter and other figures for each stream, a timeline, and its packets.

@@ -54,7 +54,11 @@ FEATURES = (
         ("Search for text", "Type any text to find packets containing it."),
         ("Filter by clicking", "Use the protocol buttons, or right-click a packet to show only "
          "its call or address."),
-        ("Arrange the list", "Click a column to sort. Right-click the header to choose columns."),
+        ("Filter by a value in the editor", "Right-click it to show only, or hide, packets with "
+         "the same value."),
+        ("Choose your columns", "Use the Columns button, or right-click a value in the editor to "
+         "add it as a column. Right-click a column's header to change or remove it."),
+        ("Arrange the list", "Click a header to sort, or drag it to move the column."),
     )),
     Topic("calls", "Follow calls", (
         ("See a call as a diagram", "Open Calls to see each call's messages and RTP streams in "
