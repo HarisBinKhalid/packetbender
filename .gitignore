@@ -22,8 +22,18 @@ htmlcov/
 *.swp
 .DS_Store
 
-# PCAP samples users may drop in while testing locally
+# Captures hold real addresses, phone numbers and audio, and so can their
+# names. Tests build the packets they need instead.
 *.pcap
 *.pcapng
-!tests/**/*.pcap
-!tests/**/*.pcapng
+*.cap
+*.pcap.gz
+*.pcapng.gz
+*.wav
+
+# Local settings and secrets
+.claude/
+.env
+.env.*
+*.pem
+*.key

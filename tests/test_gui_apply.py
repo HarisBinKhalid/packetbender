@@ -106,9 +106,9 @@ def test_apply_to_selected_packets(window):
 
 def test_unavailable_scopes_are_disabled(window):
     items = window.apply_bar.scope_combo.model()
-    assert [items.item(i).isEnabled() for i in range(4)] == [True, False, False, True]
+    assert [items.item(i).isEnabled() for i in range(5)] == [True, True, False, False, True]
     window._filter_by("5061")
-    assert items.item(2).isEnabled()
+    assert items.item(3).isEnabled()
     window.apply_bar.set_scope("filtered")
     window._clear_filter()
     assert window.apply_bar.scope() == "this"
@@ -241,3 +241,10 @@ def test_switching_theme_keeps_the_edit_in_progress(window):
     window._toggle_theme()
     assert window.dirty
     assert window.editor.field_item("IP", "src").text(1) == "9.9.9.9"
+
+
+def test_new_checksum_is_shown_after_applying(window):
+    window.editor.set_field("IP", "ttl", "9")
+    window._apply_pending()
+    expected = IP(bytes(window.model.records[0].packet[IP])).chksum
+    assert window.editor.field_item("IP", "chksum").text(1) == str(expected)

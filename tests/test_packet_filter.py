@@ -145,7 +145,7 @@ def _suggest(text):
 
 
 def test_suggests_fields_for_typed_letters():
-    assert _suggest("ip.") == ["ip.addr", "ip.dst", "ip.src", "ip.ttl"]
+    assert _suggest("ip.")[:4] == ["ip.addr", "ip.dst", "ip.src", "ip.ttl"]
     assert _suggest("si")[0] == "sip"
     assert "sip.call_id" in _suggest("call")
     assert "ip.src" in _suggest("source")  # by description

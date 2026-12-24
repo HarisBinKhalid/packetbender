@@ -36,6 +36,24 @@ COMPUTED_FIELDS = {
 }
 
 
+LAYER_TITLES = {
+    "Ether": "Ethernet", "IP": "IPv4", "Dot1Q": "VLAN (802.1Q)",
+    "CookedLinux": "Linux cooked capture",
+}
+FIELD_TITLES = {
+    "src": "Source", "dst": "Destination", "type": "Type", "version": "Version",
+    "ihl": "Header length", "tos": "Type of service", "len": "Length", "id": "ID",
+    "flags": "Flags", "frag": "Fragment offset", "ttl": "Time to live",
+    "proto": "Protocol", "chksum": "Checksum", "options": "Options",
+    "tc": "Traffic class", "fl": "Flow label", "plen": "Payload length",
+    "nh": "Next header", "hlim": "Hop limit",
+    "sport": "Source port", "dport": "Destination port",
+    "seq": "Sequence number", "ack": "Acknowledgment", "dataofs": "Data offset",
+    "reserved": "Reserved", "window": "Window", "urgptr": "Urgent pointer",
+    "vlan": "VLAN ID", "prio": "Priority",
+}
+
+
 @dataclass
 class FieldRow:
     layer: Packet

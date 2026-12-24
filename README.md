@@ -6,7 +6,8 @@
 >
 > **Contributions welcome** — bug reports, feature requests, and pull
 > requests are all encouraged. If you find a case this tool handles wrong,
-> please open an issue (ideally with a capture or steps to reproduce).
+> please open an issue with steps to reproduce it. **Issues are public:** don't
+> attach real captures, which contain addresses, phone numbers and audio.
 
 A small desktop GUI, built on [Scapy](https://scapy.net/) and PyQt6, for
 viewing and editing packets inside PCAP files — without hand-editing bytes
@@ -33,18 +34,37 @@ value.
 ## Features
 
 - **Edit once, apply anywhere.** Change a value in the packet editor, then
-  apply it to this packet, the selected packets, the filtered ones or all of
-  them. You see how many packets will change before you apply.
+  apply it to this packet, its whole call or RTP stream, the selected
+  packets, the filtered ones or all of them. You see how many packets will change before you apply.
   - *Only where the value is the same* changes matching packets only.
   - *The same text appears in the field* replaces just the part you edited,
     e.g. an IP address inside `From` headers that have different tags.
   - *The field exists* overwrites whatever is there.
   - *Also change it on the other side* covers replies, where the address or
     port is on the opposite end.
+- **Calls view**: each call as a ladder diagram, next to how it was captured
+  if you like. Changed, added and deleted messages are marked, with a summary of
+  what changed. Double-click a message to edit it, or right-click an RTP stream
+  to go to it.
+- **RTP streams view**: loss, jitter, codec and a timeline for each stream
+  (Ctrl+wheel zooms, Shift+wheel scrolls),
+  before and after your edits. Tick several streams, or use Shift+click and
+  Ctrl+click, to compare them. **Edit stream** changes the whole stream at once:
+  SSRC, payload type, numbering, addresses, or the audio itself (silence or a WAV
+  file for PCMU and PCMA, or another stream's audio with the same codec). The SDP in the call's SIP
+  messages can be updated to match.
+- **Large captures**: 300,000 packets open in seconds, and files with millions
+  open too, at roughly 1 to 1.5 GB of memory per million packets.
+- **TCP** sequence numbers are kept right when an edit changes a packet's
+  length, and SIP messages that span packets are edited as one.
+- **pcapng** files keep their interfaces, comments and name tables.
 - **Undo and redo** everything, or revert packets to how they were captured.
-- **Packet list** with sorting, optional columns (right-click the header),
-  protocol buttons, and a filter bar (see below). Right-click a packet to show only its call, or to duplicate
-  or delete it.
+- **Your own columns**: show any field or SIP header in the packet list. Use the
+  **Columns** button, or right-click a header to change or remove it. Drag
+  headers to reorder them.
+- **Right-click a value in the editor** to filter by it or to add it as a column.
+- **Packet list** with sorting, protocol buttons, and a filter bar (see below).
+  Right-click a packet to show only its call, or to duplicate or delete it.
 - **Layers tab** (every packet): L2-L4 header fields. Lengths and checksums
   are automatic; type a value or untick "Auto" to set one yourself.
 - **SIP, Body, SDP and XML tabs**: edit the start line, add, change or
@@ -57,6 +77,8 @@ value.
 - Invalid values are caught as you type, before they reach a packet.
 - Packets you don't edit are saved back byte for byte.
 - Light and dark themes.
+- The bar at the side switches between packets, calls and RTP streams. **Features**
+  lists what the app can do, and **Versions** what changed in each version.
 
 ## Status
 
@@ -70,7 +92,7 @@ is only needed on Windows if live capture is added later.
 Requires Python 3.10+.
 
 ```bash
-git clone https://github.com/<your-username>/packetbender.git
+git clone https://github.com/HarisBinKhalid/packetbender.git
 cd packetbender
 ```
 
@@ -122,6 +144,7 @@ matches nothing. A red filter isn't applied.
 | `ip.addr == 10.0.0.1` | Packets to or from an address (`10.0.0.0/24` works too) |
 | `sip.method == INVITE` | INVITE requests and their responses |
 | `sip.call_id contains abc` | Any SIP header, with `_` in place of `-` |
+| `tcp.flags contains R` | Any header field the editor shows |
 | `port >= 5060 and not rtp` | Combine with `and`, `or`, `not` and `( )` |
 | `edited` | Packets you've changed |
 | `any other text` | Packets containing that text anywhere |
@@ -133,6 +156,8 @@ matches nothing. A red filter isn't applied.
 | Ctrl+Enter | Apply the edit |
 | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | Undo / redo |
 | Enter / Delete | Edit / delete the selected packets |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Packets / calls / RTP streams |
+| F1 | List of features |
 
 ## Standalone executable (no Python/terminal needed to run)
 
@@ -196,12 +221,17 @@ packetbender/
     pcap_model.py             # PCAP load/save + checksum/length recalculation via Scapy
   gui/
     main_window.py            # Files, undo history, filtering; ties the parts together
+    columns.py                 # Packet list columns, and the dialog to choose them
+    navigation.py              # Bar at the side
+    info_pages.py               # Features and Versions pages
+    call_view.py, stream_view.py  # Calls, and RTP streams
     packet_table.py            # Packet list: model, sorting, filtering
     packet_editor.py            # Editor panel: Layers/SIP/Body/SDP/XML/RTP/Payload tabs
     filter_bar.py                # Filter bar with suggestions
     apply_bar.py                 # What changed, which packets get it, and how many
     theme.py                      # Colours, stylesheet, icons
     widgets.py                     # Small shared widgets
+  about.py                    # Text of the Features and Versions pages
   app.py                      # Application entry point
 tests/                        # Unit tests for the core (non-GUI) logic
 main.py                       # Convenience launcher (python main.py)

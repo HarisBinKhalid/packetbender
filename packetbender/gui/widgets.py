@@ -2,15 +2,34 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QPersistentModelIndex,
+    QPointF,
+    QRectF,
+    Qt,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
+    QCheckBox,
     QComboBox,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionButton,
     QStyleOptionViewItem,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -46,6 +65,33 @@ def picture(pixmap) -> QLabel:
     return result
 
 
+def _draw_check(painter: QPainter, center: QPointF, checked: bool, enabled: bool = True) -> None:
+    """Qt's own checkboxes hardly show on a dark background."""
+    colors = theme.current()
+    box = QRectF(0, 0, 16, 16)
+    box.moveCenter(center)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    fill = colors.accent if enabled else colors.border
+    painter.setPen(QPen(QColor(fill if checked or not enabled else colors.muted), 1.4))
+    painter.setBrush(QColor(fill if checked else colors.surface))
+    painter.drawRoundedRect(box, 4, 4)
+    if checked:
+        painter.setPen(QPen(QColor(colors.on_accent if enabled else colors.muted), 2))
+        painter.drawPolyline([box.topLeft() + QPointF(*p) for p in ((4, 8), (7, 11), (12, 5))])
+    painter.restore()
+
+
+class CheckBox(QCheckBox):
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        box = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        _draw_check(QPainter(self), QRectF(box).center(), self.isChecked(), self.isEnabled())
+
+
 class ComboBox(QComboBox):
     """A stylesheet-bordered QComboBox loses its arrow; draw one back."""
 
@@ -68,6 +114,8 @@ class ValueDelegate(QStyledItemDelegate):
     lock where a value would be. Edited values stand out until applied."""
 
     ROW_HEIGHT = 34
+    # The box being typed in was right-clicked: it, its index, where.
+    menu_requested = pyqtSignal(object, object, object)
 
     def __init__(self, parent, value_columns: tuple[int, ...]) -> None:
         super().__init__(parent)
@@ -141,8 +189,20 @@ class ValueDelegate(QStyledItemDelegate):
             # Pass on each keystroke, so the value is checked and can be
             # applied without having to leave the box first.
             editor.setProperty("before", index.data())
-            editor.textEdited.connect(lambda _text: self.commitData.emit(editor))
+            editor.setProperty("place", QPersistentModelIndex(index))
+            editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            # Not lambdas that hold the editor: Qt made it, so Python may
+            # clear them while they're still connected (see HANDOFF.md).
+            editor.textEdited.connect(self._on_typed)
+            editor.customContextMenuRequested.connect(self._on_editor_menu)
         return editor
+
+    def _on_typed(self, _text: str) -> None:
+        self.commitData.emit(self.sender())
+
+    def _on_editor_menu(self, pos) -> None:
+        editor = self.sender()
+        self.menu_requested.emit(editor, editor.property("place"), editor.mapToGlobal(pos))
 
     def setEditorData(self, editor, index) -> None:  # noqa: N802 - Qt override
         # Our own commits come back here; resetting the text would move the
@@ -192,3 +252,156 @@ class BadgeDelegate(QStyledItemDelegate):
         painter.setPen(color)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()
+
+
+class Choice(QWidget):
+    """A row of buttons of which one is pressed."""
+    changed = pyqtSignal()
+
+    def __init__(self, options: tuple[tuple[str, str], ...]) -> None:
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self._group = QButtonGroup(self)
+        self.buttons: dict[str, QPushButton] = {}
+        for value, text in options:
+            button = QPushButton(text)
+            button.setObjectName("chip")
+            button.setCheckable(True)
+            self._group.addButton(button)
+            self.buttons[value] = button
+            row.addWidget(button)
+        next(iter(self.buttons.values())).setChecked(True)
+        self._group.buttonToggled.connect(lambda _b, on: on and self.changed.emit())
+
+    def value(self) -> str:
+        return next(v for v, b in self.buttons.items() if b.isChecked())
+
+    def set_value(self, value: str) -> None:
+        self.buttons[value].setChecked(True)
+
+
+class _CheckDelegate(QStyledItemDelegate):
+    """A checkbox that's ticked while its row is selected."""
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        super().paint(painter, option, index)
+        _draw_check(painter, QRectF(option.rect).center(),
+                    bool(option.state & QStyle.StateFlag.State_Selected))
+
+
+class ListTable(QTableWidget):
+    """A short read-only list to choose from. Rows that differ from the
+    capture are marked. With ``several``, more than one can be chosen: with
+    the checkboxes, or with Shift or Ctrl as in any list."""
+
+    MAX_ROWS = 5  # shown before it scrolls
+
+    def __init__(self, columns: tuple[str, ...], widths: tuple[int, ...], name: str,
+                 several: bool = False) -> None:
+        self.several = several
+        if several:
+            columns, widths = ("", *columns), (38, *widths)
+        super().__init__(0, len(columns))
+        self.setAccessibleName(name)
+        self.setHorizontalHeaderLabels(columns)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection if several
+            else QAbstractItemView.SelectionMode.SingleSelection
+        )
+        if several:
+            self.setItemDelegateForColumn(0, _CheckDelegate(self))
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(32)
+        header = self.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header.setStretchLastSection(True)
+        for i, width in enumerate(widths):
+            self.setColumnWidth(i, width)
+
+    def selectionCommand(self, index, event=None):  # noqa: N802 - Qt override
+        flag = QItemSelectionModel.SelectionFlag
+        if self.several and index.isValid() and index.column() == 0 and isinstance(
+            event, QMouseEvent
+        ) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # A checkbox changes only its own row.
+            pressed = event.type() in (QEvent.Type.MouseButtonPress,
+                                       QEvent.Type.MouseButtonDblClick)
+            return flag.Toggle | flag.Rows if pressed else flag.NoUpdate
+        return super().selectionCommand(index, event)
+
+    def chosen(self) -> list[int]:
+        return sorted(i.row() for i in self.selectionModel().selectedRows())
+
+    def choose(self, rows: list[int]) -> None:
+        model, flag = self.selectionModel(), QItemSelectionModel.SelectionFlag
+        selection = QItemSelection()
+        for row in rows:
+            index = self.model().index(row, 0)
+            selection.select(index, index)
+        if rows:
+            model.setCurrentIndex(self.model().index(rows[0], int(self.several)), flag.NoUpdate)
+        model.select(selection, flag.ClearAndSelect | flag.Rows)
+
+    def show_rows(self, rows: list[tuple[str, tuple]], chosen: list[int]) -> None:
+        """``rows`` holds (state, texts); state as in ``calls.Step``."""
+        colors = theme.current()
+        shades = {"changed": colors.edited, "added": colors.success, "removed": colors.danger}
+        self.setRowCount(len(rows))
+        for r, (state, texts) in enumerate(rows):
+            if self.several:
+                tick = QTableWidgetItem()
+                tick.setToolTip("Tick several to compare them")
+                self.setItem(r, 0, tick)
+            for c, text in enumerate(texts, int(self.several)):
+                mark = c == int(self.several) and state
+                item = QTableWidgetItem(f"●  {text}" if mark else text)
+                item.setToolTip(text)
+                if mark:
+                    item.setForeground(QColor(shades[state]))
+                    item.setToolTip(f"{text}\n{state.capitalize()} since it was captured")
+                self.setItem(r, c, item)
+        height = self.horizontalHeader().sizeHint().height() + 4
+        self.setFixedHeight(height + 32 * max(1, min(len(rows), self.MAX_ROWS))
+                            + self.horizontalScrollBar().sizeHint().height())
+        self.choose(chosen if rows else [])
+
+
+class ChangeList(QFrame):
+    """What was edited, one line per distinct change."""
+
+    MAX_LINES = 5
+
+    def __init__(self, margin: int = 14) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(margin, 0, margin, 0)
+        self.text = label(wrap=True)
+        layout.addWidget(self.text)
+        self._has_changes = False
+
+    def show_changes(self, changes: list, otherwise: str) -> None:
+        """``changes`` holds ``calls.Difference`` objects."""
+        def line(change) -> str:
+            packets = f"{change.count:,} packet{'' if change.count == 1 else 's'}"
+            return f"●  {change.label}:  {change.text}   ({packets})"
+        lines = [line(c) for c in changes[:self.MAX_LINES]]
+        if len(changes) > self.MAX_LINES:
+            lines.append(f"and {len(changes) - self.MAX_LINES} more")
+            self.setToolTip("\n".join(line(c) for c in changes[:40]))
+        else:
+            self.setToolTip("")
+        self._has_changes = bool(lines)
+        self.text.setText("\n".join(lines) or otherwise)
+        self.setVisible(bool(lines or otherwise))
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        colors = theme.current()
+        self.text.setStyleSheet(f"color: {colors.edited if self._has_changes else colors.muted};")

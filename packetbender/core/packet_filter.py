@@ -20,9 +20,14 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from difflib import get_close_matches
+from itertools import islice
 from typing import Callable
 
-NUMBER, TEXT, IP_ADDRESS, MAC, FLAG = "number", "text", "ip", "mac", "flag"
+from .decode import TCP_NUMBER, UDP_NUMBER
+from .header_fields import IP_ADDRESS, MAC, NUMBER, TEXT, header_fields
+from .sdp_message import SDP_FIELDS
+
+FLAG = "flag"
 
 
 @dataclass
@@ -40,24 +45,29 @@ class Field:
     description: str
     kind: str
     values: Callable[[PacketView], list]
+    is_common: bool = True  # suggested before others
 
 
-def _layer(name: str, *fields: str):
+def _head(name: str, *protocols: str):
+    """A value from the packet's headers, for some protocols only."""
     def values(view: PacketView) -> list:
-        packet = view.record.packet
-        if not packet.haslayer(name):
+        head = view.record.head
+        if protocols and head.number not in [_NUMBERS[p] for p in protocols]:
             return []
-        layer = packet[name]
-        return [layer.getfieldval(f) for f in fields]
+        value = getattr(head, name)
+        return [] if value is None or value == "" else [value]
     return values
+
+
+_NUMBERS = {"UDP": UDP_NUMBER, "TCP": TCP_NUMBER}
 
 
 def _either(*getters):
     return lambda view: [value for getter in getters for value in getter(view)]
 
 
-def _has_layer(*names: str):
-    return lambda view: [any(view.record.packet.haslayer(n) for n in names)]
+def _has_layer(name: str):
+    return lambda view: [view.record.has_layer(name)]
 
 
 # Compact header forms (RFC 3261 and extensions).
@@ -71,23 +81,30 @@ def _header(key: str):
     names = {key, _COMPACT.get(key, key)}
 
     def values(view: PacketView) -> list:
-        sip = view.record.sip
+        sip, part = view.record.peek_sip(), view.record.continues
+        # Later parts of a message count too, so a call keeps all its packets.
+        found = [part.call_id] if part is not None and key == "call_id" else []
         if sip is None:
-            return []
-        return [h.value for h in sip.headers if h.name.lower().replace("-", "_") in names]
+            return found
+        return found + [h.value for h in sip.headers if h.name.lower().replace("-", "_") in names]
     return values
 
 
 def _sip_method(view: PacketView) -> list:
-    sip = view.record.sip
+    sip = view.record.peek_sip()
     if sip is None:
         return []
     method = sip.cseq_method() if sip.is_response() else sip.start_line.split(" ", 1)[0]
     return [method] if method else []
 
 
+def _start_line(view: PacketView) -> list:
+    sip = view.record.peek_sip()
+    return [] if sip is None else [sip.start_line]
+
+
 def _sip_status(view: PacketView) -> list:
-    sip = view.record.sip
+    sip = view.record.peek_sip()
     if sip is None or not sip.is_response():
         return []
     parts = sip.start_line.split()
@@ -101,22 +118,26 @@ def _sdp(line_type: str):
         record = view.record
         if record.sdp is not None:
             return [line.value for line in record.sdp.lines if line.type == line_type]
-        if record.sip is None or not record.sip.body:
+        sip = record.peek_sip()
+        if sip is None or not sip.body:
             return []
-        lines = record.sip.body.decode("utf-8", errors="replace").splitlines()
+        lines = sip.body.decode("utf-8", errors="replace").splitlines()
         return [line[2:] for line in lines if line.startswith(prefix)]
     return values
 
 
 def _rtp(name: str):
-    return lambda view: [] if view.record.rtp is None else [getattr(view.record.rtp, name)]
+    def values(view: PacketView) -> list:
+        rtp = view.record.rtp_header()
+        return [] if rtp is None else [getattr(rtp, name)]
+    return values
 
 
-_ip_src = _either(_layer("IP", "src"), _layer("IPv6", "src"))
-_ip_dst = _either(_layer("IP", "dst"), _layer("IPv6", "dst"))
+_ip_src, _ip_dst = _head("src"), _head("dst")
 
 FIELDS: dict[str, Field] = {f.name: f for f in (
-    Field("sip", "SIP packets", FLAG, lambda v: [v.record.has_sip]),
+    Field("sip", "SIP packets", FLAG,
+          lambda v: [v.record.has_sip or v.record.continues is not None]),
     Field("rtp", "RTP packets", FLAG, lambda v: [v.record.has_rtp]),
     Field("sdp", "Packets carrying SDP", FLAG,
           lambda v: [v.record.has_sdp or bool(_sdp("v")(v))]),
@@ -131,42 +152,66 @@ FIELDS: dict[str, Field] = {f.name: f for f in (
     Field("ip.addr", "Source or destination IP", IP_ADDRESS, _either(_ip_src, _ip_dst)),
     Field("ip.src", "Source IP", IP_ADDRESS, _ip_src),
     Field("ip.dst", "Destination IP", IP_ADDRESS, _ip_dst),
-    Field("ip.ttl", "Time to live", NUMBER,
-          _either(_layer("IP", "ttl"), _layer("IPv6", "hlim"))),
+    Field("ip.ttl", "Time to live", NUMBER, _head("ttl")),
     Field("port", "Any UDP or TCP port", NUMBER,
-          _either(_layer("UDP", "sport", "dport"), _layer("TCP", "sport", "dport"))),
-    Field("udp.port", "Source or destination UDP port", NUMBER, _layer("UDP", "sport", "dport")),
-    Field("udp.srcport", "Source UDP port", NUMBER, _layer("UDP", "sport")),
-    Field("udp.dstport", "Destination UDP port", NUMBER, _layer("UDP", "dport")),
-    Field("tcp.port", "Source or destination TCP port", NUMBER, _layer("TCP", "sport", "dport")),
-    Field("tcp.srcport", "Source TCP port", NUMBER, _layer("TCP", "sport")),
-    Field("tcp.dstport", "Destination TCP port", NUMBER, _layer("TCP", "dport")),
-    Field("eth.addr", "Source or destination MAC", MAC, _layer("Ether", "src", "dst")),
-    Field("eth.src", "Source MAC", MAC, _layer("Ether", "src")),
-    Field("eth.dst", "Destination MAC", MAC, _layer("Ether", "dst")),
+          _either(_head("sport"), _head("dport"))),
+    Field("udp.port", "Source or destination UDP port", NUMBER, _either(_head("sport", "UDP"), _head("dport", "UDP"))),
+    Field("udp.srcport", "Source UDP port", NUMBER, _head("sport", "UDP")),
+    Field("udp.dstport", "Destination UDP port", NUMBER, _head("dport", "UDP")),
+    Field("tcp.port", "Source or destination TCP port", NUMBER, _either(_head("sport", "TCP"), _head("dport", "TCP"))),
+    Field("tcp.srcport", "Source TCP port", NUMBER, _head("sport", "TCP")),
+    Field("tcp.dstport", "Destination TCP port", NUMBER, _head("dport", "TCP")),
+    Field("eth.addr", "Source or destination MAC", MAC, lambda v: v.record.mac_addresses()),
+    Field("eth.src", "Source MAC", MAC, lambda v: v.record.mac_addresses()[:1]),
+    Field("eth.dst", "Destination MAC", MAC, lambda v: v.record.mac_addresses()[1:]),
 
     Field("sip.method", "Request method, also for its responses", TEXT, _sip_method),
     Field("sip.status", "Response code", NUMBER, _sip_status),
+    Field("sip.start_line", "SIP start line", TEXT, _start_line, False),
     Field("sip.call_id", "Call-ID header", TEXT, _header("call_id")),
     Field("sip.from", "From header", TEXT, _header("from")),
     Field("sip.to", "To header", TEXT, _header("to")),
     Field("sip.body", "Message body", TEXT, lambda v: (
-        [v.record.sip.body.decode("utf-8", errors="replace")]
-        if v.record.sip is not None and v.record.sip.body else []
+        [v.record.peek_sip().body.decode("utf-8", errors="replace")]
+        if v.record.has_sip and v.record.peek_sip().body else []
     )),
-    Field("sdp.connection", "SDP c= line", TEXT, _sdp("c")),
-    Field("sdp.media", "SDP m= line", TEXT, _sdp("m")),
-    Field("sdp.attribute", "SDP a= line", TEXT, _sdp("a")),
+    *(Field(f"sdp.{name}", f"SDP {letter}= line", TEXT, _sdp(letter), letter in "cma")
+      for letter, name in SDP_FIELDS.items()),
 
     Field("rtp.ssrc", "Stream identifier", NUMBER, _rtp("ssrc")),
     Field("rtp.payload_type", "Payload type", NUMBER, _rtp("payload_type")),
     Field("rtp.seq", "Sequence number", NUMBER, _rtp("sequence")),
     Field("rtp.timestamp", "Timestamp", NUMBER, _rtp("timestamp")),
     Field("rtp.marker", "Marker bit", NUMBER, _rtp("marker")),
+    *(Field(f"rtp.{name}", f"RTP {name.replace('_', ' ')}", NUMBER, _rtp(name), False)
+      for name in ("version", "padding", "extension", "csrc_count")),
 
     Field("frame.number", "Packet number", NUMBER, lambda v: [v.position + 1]),
     Field("frame.len", "Packet length in bytes", NUMBER, lambda v: [v.summary["length"]]),
+    *(Field(*field, False) for field in header_fields()),
 )}
+
+
+def header_field_name(header: str) -> str:
+    """What filters call a SIP header, or "" if it can't have a name."""
+    key = header.strip().lower().replace("-", "_")
+    key = next((full for full, short in _COMPACT.items() if short == key), key)
+    return f"sip.{key}" if re.fullmatch(r"\w{2,}", key) else ""
+
+
+def find_field(name: str) -> Field | None:
+    """A field by name. Any SIP header is one, whether or not the capture
+    has it."""
+    name = name.strip().lower()
+    if name not in FIELDS and re.fullmatch(r"sip\.\w{2,}", name):
+        key = name[4:]
+        return Field(name, f"{key.replace('_', '-').title()} header", TEXT, _header(key))
+    return FIELDS.get(name)
+
+
+def show_values(field: Field, view: PacketView) -> str:
+    """A field's values as text, for a column."""
+    return ",  ".join(dict.fromkeys(_show(field, v) for v in field.values(view)))
 
 
 class FilterError(Exception):
@@ -182,6 +227,15 @@ class FilterError(Exception):
         self.unfinished = unfinished
 
 
+def sip_header_names(record) -> set[str]:
+    """Quicker than taking the message apart, as this looks at every one."""
+    if record.kind != "sip":
+        return set()
+    head = record.payload[len(record.sip_before):].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
+    return {line.partition(b":")[0].strip().decode("utf-8", "replace")
+            for line in head.split(b"\n")[1:] if b":" in line}
+
+
 # ----------------------------------------------------------------------
 # What's in the capture
 # ----------------------------------------------------------------------
@@ -192,17 +246,19 @@ class CaptureIndex:
 
     SAMPLE = 5000
 
-    def __init__(self, views: list[PacketView] | None = None) -> None:
-        self._views = (views or [])[:self.SAMPLE]
+    def __init__(self, views=(), header_names=None) -> None:
+        """``views`` can be any iterable. ``header_names`` are those of the
+        whole capture, if known; otherwise they're taken from ``views``."""
+        self._views = list(islice(views, self.SAMPLE))
         self._values: dict[str, list] = {}
         self.fields = dict(FIELDS)
-        for view in views or []:
-            sip = view.record.sip
-            for header in sip.headers if sip is not None else ():
-                key = header.name.lower().replace("-", "_")
-                name = f"sip.{key}"
-                if name not in self.fields and re.fullmatch(r"\w{2,}", key):
-                    self.fields[name] = Field(name, f"{header.name} header", TEXT, _header(key))
+        if header_names is None:
+            header_names = set().union(*(sip_header_names(v.record) for v in self._views))
+        for header in sorted(header_names):
+            key = header.lower().replace("-", "_")
+            name = f"sip.{key}"
+            if name not in self.fields and re.fullmatch(r"\w{2,}", key):
+                self.fields[name] = Field(name, f"{header} header", TEXT, _header(key))
 
     def values(self, name: str) -> list:
         """Distinct values of a field, most common first."""
@@ -611,15 +667,15 @@ def suggest(text: str, cursor: int, index: CaptureIndex) -> list[Suggestion]:
 
     def rank(name: str) -> tuple:
         last = name.rsplit(".", 1)[-1]
-        return not name.startswith(typed), not last.startswith(typed), name.count("."), name
+        return (not index.fields[name].is_common, not name.startswith(typed),
+                not last.startswith(typed), name.count("."), name)
 
     names = [
         n for n, f in index.fields.items()
         if (n.startswith(typed) if "." in typed else  # "ip." shouldn't offer "sip."
             typed in n or (len(typed) > 2 and typed in f.description.lower()))
     ]
-    if typed:
-        names.sort(key=rank)
+    names.sort(key=rank if typed else lambda n: not index.fields[n].is_common)
     options = [
         (n, index.fields[n].description, index.fields[n].kind == FLAG) for n in names
     ]

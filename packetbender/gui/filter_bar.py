@@ -174,7 +174,8 @@ class FilterBar(QWidget):
     parsed filter (None for no filter). It's never emitted for one that is
     wrong or matches nothing, so the list keeps showing the last good filter.
 
-    ``has_matches`` tells whether any packet passes a filter."""
+    ``has_matches(filter, thorough)`` tells whether any packet passes a
+    filter. Unless asked to be thorough, it may give up and return None."""
 
     MATCH_DELAY_MS = 200
 
@@ -244,8 +245,11 @@ class FilterBar(QWidget):
         self.clear_action.setVisible(bool(self.edit.text()))
         try:
             found = parse(self.edit.text(), self.edit.index)
-            if found is not None and (look or submitting) and not self._has_matches(found):
-                raise explain_no_match(self.edit.text(), self.edit.index)
+            matches = None
+            if found is not None and (look or submitting):
+                matches = self._has_matches(found, submitting)
+                if matches is False:
+                    raise explain_no_match(self.edit.text(), self.edit.index)
         except FilterError as error:
             if error.unfinished and not submitting:
                 self._show_problem("", None)
@@ -256,7 +260,7 @@ class FilterBar(QWidget):
             return False
         self._show_problem("", None)
         if found is None or look or submitting:
-            self._set_look("" if found is None else "valid")
+            self._set_look("valid" if matches else "")
         else:
             # Correct so far; green once it's known to match something.
             self._set_look("valid" if self.edit.property("valid") else "")
@@ -281,7 +285,7 @@ class FilterBar(QWidget):
 
     def submit(self) -> None:
         found = self._check(submitting=True)
-        if found is not False:
+        if found is not False and (found is None or self.edit.property("valid")):
             self.applied.emit(found)
 
     def refresh_theme(self) -> None:

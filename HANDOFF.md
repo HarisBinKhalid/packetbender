@@ -2,7 +2,7 @@
 
 This document exists so another AI agent (or a human) can pick up this project
 with zero prior context. Read this first, then the code — it's small enough
-to read in full (~2,500 lines across `packetbender/` + `tests/`).
+to read in full.
 
 ## What this is
 
@@ -10,20 +10,14 @@ A desktop GUI (PyQt6 + Scapy) for viewing and editing packets inside PCAP
 files, aimed at SIP/RTP telecom debugging but general enough to edit any
 packet's L2-L4 fields. Think "Wireshark, but you can actually edit and save."
 
-The user is testing this against **real production SIP/RTP call captures**
-(mainly one 2333-packet AMR voice call, kept outside the repo; ask the user for
-its location, and never commit captures or their filenames, which can contain
-phone numbers). When adding features or fixing bugs,
-prefer verifying against a real capture like this over synthetic test
-packets alone — several real bugs (see "Bugs found and fixed" below) only
-showed up against real captured data, not hand-built Scapy packets.
+**This repository is public.** Never commit captures, or put their filenames,
+addresses, phone numbers or Call-IDs in code, tests, docs or commit messages.
+Real captures are the best way to check a change, as several bugs only showed up
+in them, but they stay outside the repository. Tests build their own packets.
 
 ## Current state
 
-Version 0.5.0, actively iterating based on
-direct user testing/feedback (not a spec handed down up front — the whole
-history is "try it, report what's broken or missing, fix it"). Published
-on GitHub (see "Repository and CI" below).
+Version 0.6.0. Published on GitHub (see "Repository and CI" below).
 
 Read `CHANGELOG.md` top to bottom for the full feature/fix history — it's
 kept genuinely up to date, not an afterthought. `README.md` covers user-facing
@@ -71,14 +65,25 @@ packetbender/
     layer_fields.py         # Generic L2-L4 field introspection for ANY scapy packet
     edits.py                 # Diff an edited packet, replay the changes on others
     packet_filter.py          # Filter language (parse, FilterError, suggest)
+    header_fields.py           # Every L2-L4 field, for filters and columns
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
+    decode.py, rewrite.py      # Reading and editing the main headers without Scapy
+    capture_file.py            # pcap and pcapng readers and writers (byte level)
+    tcp_stream.py               # TCP renumbering, SIP messages spanning packets
+    calls.py                     # Calls and RTP streams, and comparing two versions
+    rtp_tools.py, sdp_sync.py    # Edits to a whole RTP stream, G.711, WAV; its SDP
   gui/
     main_window.py            # Files, undo history, filtering, applying edits
-    packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
+    packet_table.py            # Packet list (table model + sort/filter proxy)
     packet_editor.py            # Editor panel; loads and writes back one record
+    columns.py                   # Columns, and the dialog to choose them
     filter_bar.py                # Filter bar: suggestions, mistake highlighting
     apply_bar.py                 # Pending changes, scope and match options, Apply
+    call_view.py, ladder.py       # Calls view and its diagram
+    stream_view.py, stream_editor.py  # RTP streams view and its edit form
+    navigation.py, info_pages.py  # Bar at the side; Features and Versions pages
     theme.py, widgets.py          # Stylesheet/icons; shared widgets
+  about.py                     # Text of the Features and Versions pages
   app.py                       # QApplication entry point
 tests/                          # Mirrors core/ + a few GUI-level test files
 main.py                          # `python main.py` launcher (no install needed)
@@ -89,7 +94,9 @@ build.sh, packetbender.spec       # PyInstaller standalone executable build
 
 `PcapModel.load(path)` produces a list of `PacketRecord`, one per packet.
 Each `PacketRecord` holds:
-- `packet` — the actual Scapy `Packet` object (mutated in place for edits)
+- the captured bytes, and the current ones if edited (`encode()`)
+- `head` — addresses, ports and where the payload is, read from the bytes
+- `packet` — the Scapy `Packet` (mutated in place for edits), built when asked for
 - `sip` / `rtp` / `sdp` / `xml` — parsed protocol-specific view, `None` if not
   detected. **SIP body containing SDP/XML does NOT set `record.sdp`/`record.xml`**
   — that's a GUI-level concern (the SIP tab's body sub-tabs parse/serialize
@@ -107,11 +114,30 @@ Scapy's dissection cache. **Every mutation path (single-packet edit, bulk
 edit) must go through this** — don't hand-roll a parallel path.
 
 Payloads are only re-serialized when the parsed view differs from
-`_synced_payload`, and `PcapModel.save()` skips records whose
+what the packet holds, and `PcapModel.save()` skips records whose
 `is_modified()` is false, so unedited data stays byte-identical. In the GUI,
 payload editors are likewise only written back when `_is_edited()`: Qt text
 widgets can't hold CRLF or every byte value. `tests/test_lossless_editing.py`
 covers this.
+
+### Large captures
+
+Captures with millions of packets must open, so **code that runs for every
+packet must not touch `record.packet`, `.sip`, `.rtp` or `.sdp`**: Scapy takes
+about 0.5 ms and 5 KB per packet, and these stay in memory once asked for. Use
+`head`, `kind`, `payload`, `rtp_header()`, `peek_sip()` and `differs` instead.
+Call `release()` on a record after applying edits to it.
+
+- `decode.py` returns `None` for anything unusual (tunnels, fragments), and
+  Scapy is used for that packet. `rewrite.py` does the same for edits. Both
+  must give exactly what Scapy would; `tests/test_large_captures.py` checks it.
+- `PacketTable` works out rows as they're shown. `PacketProxy` sorts and filters
+  a list of positions, since `QSortFilterProxyModel` calls back into Python for
+  every comparison.
+- Checking a filter while it's typed gives up after `QUICK_CHECK_S`; Enter
+  checks every packet.
+- Rough figures: 300,000 packets open in 7 s with 430 MB; 3.3 million in 100 s
+  with 3.7 GB.
 
 ### GUI structure
 
@@ -134,12 +160,54 @@ Selecting another packet applies a pending edit to its own packet only,
 whatever scope is chosen; an invalid edit blocks the switch. Filters aren't
 re-evaluated after an edit, so edited packets don't vanish from the list.
 
-`PacketRecord.encode()` remembers the built bytes because Scapy is slow
-(about 1 ms per packet). `apply_edits()` clears it.
+`PacketRecord.encode()` remembers the built bytes; `apply_edits()` clears them.
+`peek_packet()` gives the Scapy packet without keeping it in memory. An edited
+record is `release()`d so the editor reads back its new lengths and checksums.
+
+**Columns and filters share field names.** A column is a standard one (`STANDARD`
+in `gui/columns.py`) or any field in `packet_filter.FIELDS`. `header_fields.py`
+adds every Scapy layer field the editor shows, reading common ones from bytes;
+`tests/test_header_fields.py` checks that they equal the editor's values, which
+is what lets a right-click in the editor become a filter or a column. Columns
+are saved as JSON in the settings, so don't rename fields without a reason.
+Never use a column's number across changes; look it up with `column_index(key)`.
+
+### TCP, calls and streams
+
+**Every change goes through `_commit()`**, which calls `tcp_stream.settle()` to
+fix the TCP connections it touched. Don't assign `model.records` directly.
+`settle()` works out numbers from what was *captured* (`record.tcp`), not from
+the previous numbers, so edits, reverts and undo can't drift apart. A number
+the user typed is left alone.
+
+On TCP, `record.sip` is the whole message on the packet where it starts.
+`sip_rest` is the end of it that later packets carry; those have `continues` set
+and `is_sip_part` true, and aren't edited directly. A packet can end one message
+and start another. Resent segments are recognized by their captured numbers;
+editing only the original leaves the copy as it was.
+
+**Before and after** compares `model.captured` (the list as loaded, never
+changed) with `model.records`. Packets are matched by `record.index`, which
+copies keep, so a stream is still the same one after its SSRC and ports change.
+Calls are found by Call-ID, and streams are tied to calls by the addresses in SDP.
+
+**In the Calls view, a click only chooses** a message or stream; a double-click
+or Enter opens the editor, and a stream's right-click menu is the only way to the
+RTP streams view. A click must not scroll the diagram, or the second half of a
+double-click lands on another line (`Ladder.mark()` against `set_current()`).
+
+**SDP follows a stream edit** through `sdp_sync.py`, which edits only the lines
+that must change. An address shared by several media descriptions isn't changed
+under the others, and the sender's payload types stay if the stream coming back
+still uses them.
+
+**pcapng**: every block of the file is kept and packets point to theirs
+(`record.origin`). Only edited packets are rebuilt. Packet times are copied from
+the original block, so a feature that edits times must change `_packet_block()`.
 
 ## Bugs found and fixed (read before touching related code)
 
-These were real, user-reported bugs against the actual capture file, not
+These were real, user-reported bugs, not
 hypotheticals — worth understanding before changing nearby code, since the
 underlying traps are non-obvious and easy to reintroduce.
 
@@ -150,9 +218,10 @@ underlying traps are non-obvious and easy to reintroduce.
    in `layer_fields.py` does this. If you ever bypass `apply_edits()`, you
    will hit this again.
 
-2. **PcapNgReader has no `.linktype` attribute** (unlike classic `PcapReader`
-   — pcapng stores link-layer type per-interface). `PcapModel.load()` uses
-   `getattr(reader, "linktype", None)`.
+2. **pcapng has no single link type**: it belongs to each interface, so
+   `model.linktype` is `None` for these files. Scapy's own pcapng reader mixes
+   up interfaces when a file has several sections, and its writer loses most of
+   the file, which is why `capture_file.py` exists.
 
 3. **Unrecognized/misdissected link-layer type → everything shows as opaque
    `Raw`.** `PcapModel.load()` retries as Ethernet, then bare IP, before
@@ -187,6 +256,13 @@ underlying traps are non-obvious and easy to reintroduce.
    `packet_table.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
    on startup to override it.
 
+8. **Lambdas that hold a widget Qt made**: connecting a widget's signal to a
+   lambda that uses that same widget is safe only if Python created it. For one
+   that Qt made (as `horizontalHeader()` was),
+   Python's garbage collector can clear the lambda while it's still connected, and
+   the next signal is a segfault. It works until the first collection, so tests
+   miss it. Connect a method and look the widget up there, or use `sender()`.
+
 ## Design decisions worth knowing (so you don't relitigate them)
 
 - **RTP detection is a heuristic** (`version` bits == 2 in the first byte).
@@ -208,12 +284,10 @@ underlying traps are non-obvious and easy to reintroduce.
   request). The Apply button always shows how many packets will change.
 - **Addresses are validated before Scapy sees them.** Scapy treats an invalid
   one as a hostname and blocks on a DNS lookup.
-- **CHANGELOG versioning became loose partway through**: early commits bump
-  `__version__`/`pyproject.toml` per feature (0.1.0 → 0.4.0), but several
-  recent fix/feature commits were folded into an ongoing "Unreleased"
-  section without a version bump. This was a deliberate choice to match
-  established pattern rather than bump on every single commit — continue
-  accumulating under Unreleased unless the user asks for a release cut.
+- **Versions**: changes collect under "Unreleased" in `CHANGELOG.md` until a
+  release. A release updates `CHANGELOG.md`, `about.py`, `__version__` and
+  `pyproject.toml` together; `tests/test_about.py` checks that they agree. New
+  features also belong in `FEATURES` in `about.py`, which users see in the app.
 
 ## Testing conventions
 
@@ -227,8 +301,8 @@ underlying traps are non-obvious and easy to reintroduce.
 - Run everything: `.venv/bin/python -m pytest -q`, or on Windows
   `.venv\Scripts\python -m pytest -q` (venv already has
   scapy/PyQt6/pytest installed — don't recreate it unless it's missing).
-- **When fixing a reported bug, reproduce it first against the real
-  capture file** (or a synthetic packet crafted to match the exact failure
+- **When fixing a reported bug, reproduce it first against a real
+  capture** (or a synthetic packet crafted to match the exact failure
   mode) before touching code, and add a regression test that fails without
   the fix and passes with it — every bug fix in this project's history
   followed that pattern (see commit messages for `git log`).
@@ -254,15 +328,9 @@ CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
 there, so `import packetbender` only resolves when the repo root is on
 `sys.path`.
 
-## Standing user preferences observed this session
+## Working agreements
 
-- Wants direct, working code over discussion — task requests have been
-  terse ("add support for X", "fix Y") and the expected response is
-  implementation + verification, not a design proposal to review first.
-- Wants bugs *reproduced against real data* before being called fixed, not
-  just "should work" reasoning from reading the code.
+- Working code over long proposals, one commit per logical change.
+- Reproduce a bug before fixing it, and check the fix the same way.
 - Every change must support both Linux and Windows (see the section above).
-- Comfortable with git commits happening per logical change without asking
-  each time (this session made ~15 commits, one per feature/fix, all with
-  descriptive bodies) — but has not given standing approval for
-  `git push`. Ask before pushing.
+- Ask the maintainer before pushing.

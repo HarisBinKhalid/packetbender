@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 
 _LINE_SEP = b"\r\n"
 
+# What filters call each type of line.
+SDP_FIELDS = {
+    "c": "connection", "m": "media", "a": "attribute", "v": "version", "o": "origin",
+    "s": "session", "i": "information", "u": "uri", "e": "email", "p": "phone",
+    "b": "bandwidth", "t": "time", "r": "repeat", "z": "zone", "k": "key",
+}
+
 
 @dataclass
 class SdpLine:

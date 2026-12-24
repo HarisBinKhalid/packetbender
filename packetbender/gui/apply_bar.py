@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -16,9 +15,10 @@ from PyQt6.QtWidgets import (
 
 from packetbender.core.edits import MATCH_ANY, MATCH_SAME, MATCH_TEXT, ApplyOptions, FieldChange
 from packetbender.gui import theme
-from packetbender.gui.widgets import ComboBox, label, set_state
+from packetbender.gui.widgets import CheckBox, ComboBox, label, set_state
 
 SCOPE_THIS = "this"
+SCOPE_CONVERSATION = "conversation"
 SCOPE_SELECTED = "selected"
 SCOPE_FILTERED = "filtered"
 SCOPE_ALL = "all"
@@ -54,7 +54,7 @@ class ApplyBar(QFrame):
         form.setColumnStretch(1, 1)
         self.scope_combo = ComboBox()
         self.scope_combo.setAccessibleName("Packets to apply to")
-        for scope in (SCOPE_THIS, SCOPE_SELECTED, SCOPE_FILTERED, SCOPE_ALL):
+        for scope in (SCOPE_THIS, SCOPE_CONVERSATION, SCOPE_SELECTED, SCOPE_FILTERED, SCOPE_ALL):
             self.scope_combo.addItem("", scope)
         form.addWidget(label("Apply to", "muted"), 0, 0)
         form.addWidget(self.scope_combo, 0, 1)
@@ -68,7 +68,7 @@ class ApplyBar(QFrame):
         form.addWidget(self.match_label, 1, 0)
         form.addWidget(self.match_combo, 1, 1)
 
-        self.both_check = QCheckBox("Also change it on the other side (source ↔ destination)")
+        self.both_check = CheckBox("Also change it on the other side (source ↔ destination)")
         self.both_check.setToolTip(
             "Replies carry the same address or port on the opposite side, so this\n"
             "changes both directions of a conversation at once."
@@ -110,10 +110,17 @@ class ApplyBar(QFrame):
             both_directions=self.both_check.isChecked() and self._both_applies(),
         )
 
-    def set_scope_counts(self, selected: int, filtered: int | None, total: int) -> None:
-        """``filtered`` is None when no filter is active."""
+    def set_scope_counts(self, selected: int, filtered: int | None, total: int,
+                         conversation: tuple[str, int] = ("", 0)) -> None:
+        """``filtered`` is None when no filter is active. ``conversation`` is
+        what this packet belongs to ("call" or "stream") and its size."""
+        kind, size = conversation
         rows = (
             (SCOPE_THIS, "This packet only", True),
+            (SCOPE_CONVERSATION, {
+                "call": f"This whole call, with its RTP ({size:,})",
+                "stream": f"This whole RTP stream ({size:,})",
+            }.get(kind, "This whole call or stream (not in one)"), size > 1),
             (SCOPE_SELECTED, f"Selected packets ({selected:,})", selected > 1),
             (SCOPE_FILTERED, "Filtered packets (no filter set)" if filtered is None
              else f"Filtered packets ({filtered:,})", bool(filtered)),

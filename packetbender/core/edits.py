@@ -136,21 +136,62 @@ class FieldChange(Change):
         return _arrow(self.old, self.new)
 
     def plan(self, record, options):
-        layer = nth_layer(record.packet, self.layer_name, self.nth)
-        if layer is None:
-            return []
+        quick = _quick_values(record, self.layer_name) if self.nth == 0 else None
+        if quick is not None and self.field in quick:
+            def read(name):
+                return str(quick[name])
+        else:
+            layer = nth_layer(record.packet, self.layer_name, self.nth)
+            if layer is None:
+                return []
+
+            def read(name):
+                return display_value(layer.getfieldval(name))
+
+        def write(name):
+            if not (self.nth == 0 and _set_quickly(record, self.layer_name, name, self.value)):
+                target = nth_layer(record.packet, self.layer_name, self.nth)
+                setattr(target, name, copy.copy(self.value))
+
         fields = [self.field]
         if options.both_directions and options.match != MATCH_ANY and self.has_opposite:
             fields.append(OPPOSITE_FIELD[self.field])
 
         actions = []
         for name in fields:
-            current = display_value(layer.getfieldval(name))
+            current = read(name)
             if current == self.new:
                 continue
             if options.match == MATCH_ANY or current == self.old:
-                actions.append(lambda name=name: setattr(layer, name, copy.copy(self.value)))
+                actions.append(lambda name=name: write(name))
         return actions
+
+
+# What a field Scapy shows is called in a record's head.
+_QUICK_FIELDS = {
+    "IP": {"src": "src", "dst": "dst", "ttl": "ttl"},
+    "IPv6": {"src": "src", "dst": "dst", "hlim": "ttl"},
+    "UDP": {"sport": "sport", "dport": "dport"},
+    "TCP": {"sport": "sport", "dport": "dport"},
+}
+
+
+def _quick_values(record, layer_name: str) -> dict | None:
+    """Current values that can be read without Scapy, or None if it's
+    needed. They say nothing about edits not applied yet."""
+    names, head = _QUICK_FIELDS.get(layer_name), record.head
+    if names is None or record.is_dissected or head.transport < 0:
+        return None
+    if layer_name not in (head.proto, "IPv6" if ":" in head.src else "IP"):
+        return None
+    return {name: getattr(head, known) for name, known in names.items()}
+
+
+def _set_quickly(record, layer_name: str, name: str, value) -> bool:
+    if _quick_values(record, layer_name) is None:
+        return False
+    known = _QUICK_FIELDS[layer_name].get(name)
+    return known is not None and record.set_header(**{known: value})
 
 
 @dataclass
@@ -397,6 +438,8 @@ class RtpChange(Change):
 # Payload access shared by every kind of record
 # ----------------------------------------------------------------------
 def payload_kind(record) -> str | None:
+    if record.is_sip_part:
+        return None  # edited where the message starts
     if record.has_sip:
         return "sip"
     if record.has_rtp:
@@ -405,6 +448,9 @@ def payload_kind(record) -> str | None:
         return "sdp"
     if record.has_xml:
         return "xml"
+    head = record.head
+    if head.transport >= 0 and not record.is_dissected:
+        return "raw" if head.end > head.start else None
     return "raw" if record.packet.haslayer("Raw") else None
 
 
@@ -417,7 +463,7 @@ def get_payload(record) -> bytes:
     if kind == "xml":
         return record.xml.encode("utf-8")
     if kind == "raw":
-        return bytes(record.packet["Raw"].load)
+        return record.current_payload()
     return b""
 
 
@@ -565,7 +611,10 @@ def _diff_payload(before, after) -> list[Change]:
 # Applying
 # ----------------------------------------------------------------------
 def would_change(record, changes: list[Change], options: ApplyOptions) -> bool:
-    return any(change.plan(record, options) for change in changes)
+    try:
+        return any(change.plan(record, options) for change in changes)
+    finally:
+        record.release()
 
 
 def apply_changes(record, changes: list[Change], options: ApplyOptions):
@@ -578,5 +627,5 @@ def apply_changes(record, changes: list[Change], options: ApplyOptions):
     for action in actions:
         action()
     edited.apply_edits()
-    edited.encode()  # some invalid values only fail here
+    edited.release()  # some invalid values only fail here
     return edited

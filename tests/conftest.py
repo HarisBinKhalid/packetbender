@@ -16,7 +16,7 @@ def isolated(tmp_path, monkeypatch):
     QSettings.setPath(
         QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings")
     )
-    for name in ("critical", "warning", "question", "information"):
+    for name in ("critical", "warning", "question", "information", "exec"):
         def unexpected(*args, _name=name, **_kwargs):
             raise AssertionError(f"unexpected {_name} dialog: {args[1:]}")
         monkeypatch.setattr(QMessageBox, name, unexpected)

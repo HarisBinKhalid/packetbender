@@ -10,6 +10,7 @@ one), so ``write_to`` only touches what differs from what was loaded.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from xml.parsers.expat import ExpatError
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -33,30 +34,22 @@ from PyQt6.QtWidgets import (
 from scapy.packet import Raw
 
 from packetbender.core.edits import RTP_FIELDS
-from packetbender.core.layer_fields import editable_layers, field_rows, parse_field_text
-from packetbender.core.sdp_message import SdpLine, SdpMessage, looks_like_sdp
+from packetbender.core.header_fields import field_name
+from packetbender.core.layer_fields import (
+    FIELD_TITLES,
+    LAYER_TITLES,
+    editable_layers,
+    field_rows,
+    parse_field_text,
+)
+from packetbender.core.packet_filter import find_field, header_field_name
+from packetbender.core.sdp_message import SDP_FIELDS, SdpLine, SdpMessage, looks_like_sdp
 from packetbender.core.sip_message import CONTENT_LENGTH_NAMES, SipHeader, SipMessage
 from packetbender.core.xml_message import looks_like_xml, pretty_print
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import ApplyBar
 from packetbender.gui.widgets import AUTO_ROLE, ORIGINAL_ROLE, ValueDelegate, label, set_state
 
-LAYER_TITLES = {
-    "Ether": "Ethernet", "IP": "IPv4", "Dot1Q": "VLAN (802.1Q)",
-    "CookedLinux": "Linux cooked capture",
-}
-FIELD_TITLES = {
-    "src": "Source", "dst": "Destination", "type": "Type", "version": "Version",
-    "ihl": "Header length", "tos": "Type of service", "len": "Length", "id": "ID",
-    "flags": "Flags", "frag": "Fragment offset", "ttl": "Time to live",
-    "proto": "Protocol", "chksum": "Checksum", "options": "Options",
-    "tc": "Traffic class", "fl": "Flow label", "plen": "Payload length",
-    "nh": "Next header", "hlim": "Hop limit",
-    "sport": "Source port", "dport": "Destination port",
-    "seq": "Sequence number", "ack": "Acknowledgment", "dataofs": "Data offset",
-    "reserved": "Reserved", "window": "Window", "urgptr": "Urgent pointer",
-    "vlan": "VLAN ID", "prio": "Priority",
-}
 RTP_TITLES = {
     "version": "Version", "padding": "Padding", "extension": "Extension",
     "csrc_count": "CSRC count", "marker": "Marker", "payload_type": "Payload type",
@@ -89,15 +82,28 @@ def _restore_newlines(text: str, original: str) -> str:
     return text.replace("\n", "\r\n")
 
 
+@dataclass
+class ValueRef:
+    """A value that was right-clicked, for filtering and columns."""
+    field: str  # its name in filters; "" for text that has none
+    title: str
+    text: str  # as the packet has it, without edits not applied yet
+    selection: str = ""  # just this part of it
+
+
 class PacketEditor(QFrame):
     edited = pyqtSignal()
+    # ValueRef, where, and the menu to add to (or None)
+    value_menu_requested = pyqtSignal(object, object, object)
     close_requested = pyqtSignal()
+    message_start_requested = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("card")
         self.setMinimumWidth(400)
         self.layer_rows: list = []
+        self._rtp_loaded: dict[str, str] = {}
         # What each payload editor showed right after loading, to tell
         # whether the user changed it (see _is_edited).
         self._loaded_content: dict[QWidget, object] = {}
@@ -136,6 +142,7 @@ class PacketEditor(QFrame):
         self.sdp_tab, self.sdp_table = self._build_sdp_editor()
         self.xml_tab, self.xml_edit = self._build_xml_editor()
         self.raw_tab, self.raw_edit = self._build_raw_tab()
+        self.part_tab = self._build_part_tab()
         # Payload tabs come and go with the packet's contents.
         self.tabs.addTab(self.layers_tab, "Layers")
 
@@ -157,10 +164,14 @@ class PacketEditor(QFrame):
 
     def _build_layers_tab(self) -> QWidget:
         widget, layout = self._tab()
-        layout.addWidget(label("Click a boxed value to change it.", "muted"))
+        layout.addWidget(label(
+            "Click a boxed value to change it. Right-click to filter by it or add it as a column.",
+            "muted", wrap=True,
+        ))
         self.layer_tree = QTreeWidget()
         self.layer_tree.setHeaderLabels(["Field", "Value", ""])
         self.layer_tree.setItemDelegate(ValueDelegate(self.layer_tree, (_VALUE,)))
+        self._offer_menu(self.layer_tree, self._layer_value)
         self.layer_tree.itemEntered.connect(self._show_tree_cursor)
         self.layer_tree.viewportEntered.connect(self.layer_tree.viewport().unsetCursor)
         self.layer_tree.setIndentation(14)
@@ -184,6 +195,8 @@ class PacketEditor(QFrame):
         self.start_line_edit.setFont(theme.mono_font())
         self.start_line_edit.setAccessibleName("SIP start line")
         self.start_line_edit.textEdited.connect(self._on_edit)
+        self._offer_text_menu(self.start_line_edit, lambda: ValueRef(
+            "sip.start_line", "SIP start line", self._loaded_content[self.start_line_edit]))
         layout.addWidget(label("START LINE", "section"))
         layout.addWidget(self.start_line_edit)
 
@@ -232,6 +245,8 @@ class PacketEditor(QFrame):
             edit = QLineEdit()
             edit.setAccessibleName(RTP_TITLES[name])
             edit.textEdited.connect(self._on_edit)
+            self._offer_text_menu(edit, lambda n=name: ValueRef(
+                f"rtp.{'seq' if n == 'sequence' else n}", RTP_TITLES[n], self._rtp_loaded[n]))
             self.rtp_edits[name] = edit
             form.addRow(label(RTP_TITLES[name], "muted"), edit)
         layout.addLayout(form)
@@ -250,18 +265,77 @@ class PacketEditor(QFrame):
         layout.addWidget(edit)
         return widget, edit
 
+    def _build_part_tab(self) -> QWidget:
+        widget, layout = self._tab()
+        self.part_label = label(wrap=True)
+        layout.addWidget(self.part_label)
+        button = QPushButton("Go to the start of the message")
+        button.clicked.connect(self.message_start_requested)
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        return widget
+
     def _text_edit(self, name: str) -> QPlainTextEdit:
         edit = QPlainTextEdit()
         edit.setFont(theme.mono_font())
         edit.setAccessibleName(name)
         edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         edit.textChanged.connect(self._on_edit)
+        self._offer_text_menu(edit, lambda: ValueRef("", name, ""))
         return edit
+
+    # Right-clicking a value ---------------------------------------------
+    def _offer_menu(self, view, find) -> None:
+        """``find`` gives the ValueRef at an index, or None."""
+        def show(index, where, menu=None) -> None:
+            value = find(index) if index.isValid() else None
+            if value is not None:
+                self.value_menu_requested.emit(value, where, menu)
+            elif menu is not None:
+                menu.exec(where)
+
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        view.customContextMenuRequested.connect(
+            lambda pos: show(view.indexAt(pos), view.viewport().mapToGlobal(pos))
+        )
+        view.itemDelegate().menu_requested.connect(
+            lambda box, index, where: show(index, where, box.createStandardContextMenu())
+        )
+
+    def _offer_text_menu(self, edit, find) -> None:
+        def show(pos) -> None:
+            value = find()
+            cursor = edit.textCursor() if isinstance(edit, QPlainTextEdit) else None
+            value.selection = (cursor or edit).selectedText()
+            self.value_menu_requested.emit(
+                value, edit.mapToGlobal(pos), edit.createStandardContextMenu()
+            )
+        edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        edit.customContextMenuRequested.connect(show)
+
+    def _layer_value(self, index) -> ValueRef | None:
+        nth = index.sibling(index.row(), _FIELD).data(_ROW_ROLE)
+        if nth is None:
+            return None  # a layer's title
+        row = self.layer_rows[nth]
+        name = field_name(row.layer_name, row.field_name)
+        field = find_field(name)
+        return ValueRef(name, field.description if field else row.field_name, row.value)
+
+    def _table_value(self, table: QTableWidget, index) -> ValueRef | None:
+        name, value = (index.sibling(index.row(), c).data(ORIGINAL_ROLE) or "" for c in range(2))
+        if not name:
+            return None  # a row just added
+        if table is self.header_table:
+            return ValueRef(header_field_name(name), name, value)
+        line = SDP_FIELDS.get(name)
+        return ValueRef(f"sdp.{line}" if line else "", f"SDP {name}=", value)
 
     def _table(self, columns: tuple[str, ...], first_width: int) -> QTableWidget:
         table = QTableWidget(0, len(columns))
         table.setHorizontalHeaderLabels(columns)
         table.setItemDelegate(ValueDelegate(table, (0, 1)))
+        self._offer_menu(table, lambda index: self._table_value(table, index))
         table.itemEntered.connect(lambda item: self._show_cursor(
             table, bool(item.flags() & Qt.ItemFlag.ItemIsEditable)
         ))
@@ -427,14 +501,22 @@ class PacketEditor(QFrame):
 
     def _load_payload(self, record) -> None:
         self._remove_payload_tabs()
-        if record.has_sip:
+        if record.is_sip_part:
+            self.tabs.addTab(self.part_tab, "SIP")
+            self.part_label.setText(
+                f"This packet carries a later part of “{record.continues.start_line}”.\n\n"
+                "Edit the message in the packet where it starts. It's divided over "
+                "these packets again when you apply."
+            )
+        elif record.has_sip:
             self.tabs.addTab(self.sip_tab, "SIP")
             self.tabs.addTab(self.body_tab, "Body")
             self._load_sip(record.sip)
         elif record.has_rtp:
             self.tabs.addTab(self.rtp_tab, "RTP")
             for name in RTP_FIELDS:
-                self.rtp_edits[name].setText(self._rtp_text(record.rtp, name))
+                self._rtp_loaded[name] = self._rtp_text(record.rtp, name)
+                self.rtp_edits[name].setText(self._rtp_loaded[name])
                 set_state(self.rtp_edits[name], "edited", False)
             self.rtp_media_label.setText(
                 f"Followed by {len(record.rtp_media):,} bytes of media, which are kept as is. "
@@ -505,6 +587,8 @@ class PacketEditor(QFrame):
         one). Raises ValueError with a readable message if a value is
         invalid."""
         self._write_layers(record)
+        if record.is_sip_part:
+            return
         if record.has_sip:
             self._write_sip(record)
         elif record.has_rtp:

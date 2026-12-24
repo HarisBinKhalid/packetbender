@@ -8,6 +8,7 @@ multiple ``Via`` lines) are preserved on round-trip.
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 
 _LINE_SEP = b"\r\n"
@@ -21,17 +22,19 @@ _KNOWN_METHODS = (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class SipHeader:
     name: str
     value: str
 
 
-@dataclass
+@dataclass(slots=True)
 class SipMessage:
     start_line: str
     headers: list[SipHeader] = field(default_factory=list)
     body: bytes = b""
+    # Bytes of the body that exist but weren't captured (TCP only).
+    missing: int = 0
 
     @classmethod
     def parse(cls, payload: bytes) -> "SipMessage | None":
@@ -57,7 +60,7 @@ class SipMessage:
                 continue
             name, _, value = line.partition(b":")
             headers.append(SipHeader(
-                name=name.decode("utf-8", errors="replace").strip(),
+                name=sys.intern(name.decode("utf-8", errors="replace").strip()),
                 value=value.decode("utf-8", errors="replace").strip(),
             ))
 
@@ -101,6 +104,9 @@ class SipMessage:
         parts = value.split()
         return parts[-1] if parts else None
 
+    def call_id(self) -> str:
+        return self.get("Call-ID") or self.get("i") or ""
+
     def content_type(self) -> str:
         """The body's MIME type (e.g. ``application/sdp``), lower-cased and
         stripped of parameters, or "" if absent. Falls back to the SIP
@@ -112,7 +118,7 @@ class SipMessage:
 
     def serialize(self, fix_content_length: bool = True) -> bytes:
         if fix_content_length:
-            self._set_content_length(len(self.body))
+            self._set_content_length(len(self.body) + self.missing)
 
         lines = [self.start_line.encode("utf-8")]
         for h in self.headers:
