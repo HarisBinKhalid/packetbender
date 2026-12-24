@@ -71,10 +71,12 @@ def _header(key: str):
     names = {key, _COMPACT.get(key, key)}
 
     def values(view: PacketView) -> list:
-        sip = view.record.sip
+        sip, part = view.record.sip, view.record.continues
+        # Later parts of a message count too, so a call keeps all its packets.
+        found = [part.call_id] if part is not None and key == "call_id" else []
         if sip is None:
-            return []
-        return [h.value for h in sip.headers if h.name.lower().replace("-", "_") in names]
+            return found
+        return found + [h.value for h in sip.headers if h.name.lower().replace("-", "_") in names]
     return values
 
 
@@ -116,7 +118,8 @@ _ip_src = _either(_layer("IP", "src"), _layer("IPv6", "src"))
 _ip_dst = _either(_layer("IP", "dst"), _layer("IPv6", "dst"))
 
 FIELDS: dict[str, Field] = {f.name: f for f in (
-    Field("sip", "SIP packets", FLAG, lambda v: [v.record.has_sip]),
+    Field("sip", "SIP packets", FLAG,
+          lambda v: [v.record.has_sip or v.record.continues is not None]),
     Field("rtp", "RTP packets", FLAG, lambda v: [v.record.has_rtp]),
     Field("sdp", "Packets carrying SDP", FLAG,
           lambda v: [v.record.has_sdp or bool(_sdp("v")(v))]),

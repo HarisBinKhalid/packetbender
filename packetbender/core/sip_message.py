@@ -32,6 +32,8 @@ class SipMessage:
     start_line: str
     headers: list[SipHeader] = field(default_factory=list)
     body: bytes = b""
+    # Bytes of the body that exist but weren't captured (TCP only).
+    missing: int = 0
 
     @classmethod
     def parse(cls, payload: bytes) -> "SipMessage | None":
@@ -101,6 +103,9 @@ class SipMessage:
         parts = value.split()
         return parts[-1] if parts else None
 
+    def call_id(self) -> str:
+        return self.get("Call-ID") or self.get("i") or ""
+
     def content_type(self) -> str:
         """The body's MIME type (e.g. ``application/sdp``), lower-cased and
         stripped of parameters, or "" if absent. Falls back to the SIP
@@ -112,7 +117,7 @@ class SipMessage:
 
     def serialize(self, fix_content_length: bool = True) -> bytes:
         if fix_content_length:
-            self._set_content_length(len(self.body))
+            self._set_content_length(len(self.body) + self.missing)
 
         lines = [self.start_line.encode("utf-8")]
         for h in self.headers:

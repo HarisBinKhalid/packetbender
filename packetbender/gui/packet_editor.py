@@ -92,6 +92,7 @@ def _restore_newlines(text: str, original: str) -> str:
 class PacketEditor(QFrame):
     edited = pyqtSignal()
     close_requested = pyqtSignal()
+    message_start_requested = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -136,6 +137,7 @@ class PacketEditor(QFrame):
         self.sdp_tab, self.sdp_table = self._build_sdp_editor()
         self.xml_tab, self.xml_edit = self._build_xml_editor()
         self.raw_tab, self.raw_edit = self._build_raw_tab()
+        self.part_tab = self._build_part_tab()
         # Payload tabs come and go with the packet's contents.
         self.tabs.addTab(self.layers_tab, "Layers")
 
@@ -249,6 +251,16 @@ class PacketEditor(QFrame):
         edit = self._text_edit("Raw payload")
         layout.addWidget(edit)
         return widget, edit
+
+    def _build_part_tab(self) -> QWidget:
+        widget, layout = self._tab()
+        self.part_label = label(wrap=True)
+        layout.addWidget(self.part_label)
+        button = QPushButton("Go to the start of the message")
+        button.clicked.connect(self.message_start_requested)
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        return widget
 
     def _text_edit(self, name: str) -> QPlainTextEdit:
         edit = QPlainTextEdit()
@@ -427,7 +439,14 @@ class PacketEditor(QFrame):
 
     def _load_payload(self, record) -> None:
         self._remove_payload_tabs()
-        if record.has_sip:
+        if record.is_sip_part:
+            self.tabs.addTab(self.part_tab, "SIP")
+            self.part_label.setText(
+                f"This packet carries a later part of “{record.continues.start_line}”.\n\n"
+                "Edit the message in the packet where it starts. It's divided over "
+                "these packets again when you apply."
+            )
+        elif record.has_sip:
             self.tabs.addTab(self.sip_tab, "SIP")
             self.tabs.addTab(self.body_tab, "Body")
             self._load_sip(record.sip)
@@ -505,6 +524,8 @@ class PacketEditor(QFrame):
         one). Raises ValueError with a readable message if a value is
         invalid."""
         self._write_layers(record)
+        if record.is_sip_part:
+            return
         if record.has_sip:
             self._write_sip(record)
         elif record.has_rtp:

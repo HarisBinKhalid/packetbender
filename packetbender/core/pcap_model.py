@@ -9,14 +9,16 @@ explicitly pinned a value via the generic field editor.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from scapy.config import conf
 from scapy.layers.inet import IP
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
-from scapy.utils import PcapReader, wrpcap
+from scapy.utils import PcapReader
 
+from . import capture_file, tcp_stream
 from .layer_fields import COMPUTED_FIELDS, finalize_packet
 from .rtp_message import RtpHeader, looks_like_rtp, parse_rtp, serialize_rtp
 from .sdp_message import SdpMessage, looks_like_sdp
@@ -40,6 +42,19 @@ class PacketRecord:
     # the generic field editor - these are left alone on save instead of
     # being recomputed.
     manual_fields: set = field(default_factory=set)
+    # Where it came from: its connection, its block in a pcapng file, and
+    # the link-layer type its file declared.
+    tcp: tcp_stream.TcpOrigin | None = None
+    origin: capture_file.BlockOrigin | None = None
+    linktype: int | None = None
+    # On TCP a packet can hold more than one message, or part of one.
+    # `sip` is the first message that starts here, `sip_before` and
+    # `sip_after` the bytes around it, and `sip_rest` the end of it that
+    # later packets carry. See tcp_stream.
+    sip_before: bytes = b""
+    sip_after: bytes = b""
+    sip_rest: bytes = b""
+    continues: tcp_stream.SipPart | None = None
     # The parsed payload as last read from / written to `packet`. Parsing
     # normalizes formatting, so the payload is only re-serialized when
     # this shows it was really edited.
@@ -77,11 +92,31 @@ class PacketRecord:
     def reverted(self) -> "PacketRecord":
         """A fresh copy of this packet as it was captured."""
         pkt = type(self.packet)(self._captured)
-        for name in ("time", "wirelen", "sniffed_on", "direction", "comment"):
+        for name in ("time", "wirelen", "sniffed_on", "direction", "comments"):
             value = getattr(self.packet, name, None)
             if value is not None:
                 setattr(pkt, name, value)
-        return PacketRecord.from_packet(self.index, pkt)
+        record = PacketRecord.from_packet(self.index, pkt)
+        record.tcp, record.origin, record.linktype = self.tcp, self.origin, self.linktype
+        if self.tcp is not None:
+            # Messages on TCP are found by looking at the whole connection,
+            # which tcp_stream.settle() does next.
+            record.sip = None
+            record.mark_synced()
+        return record
+
+    @property
+    def captured(self) -> bytes:
+        return self._captured
+
+    def mark_synced(self) -> None:
+        """The parsed payload was just read from the packet."""
+        self._synced_payload = self._payload_state()
+
+    def replace_payload(self, payload: bytes) -> None:
+        self._set_raw_payload(payload)
+        self.mark_synced()
+        self.apply_edits()
 
     def _payload_state(self):
         if self.sip is not None:
@@ -111,6 +146,11 @@ class PacketRecord:
     @property
     def has_sip(self) -> bool:
         return self.sip is not None
+
+    @property
+    def is_sip_part(self) -> bool:
+        """Whether all this packet has is a later part of a message."""
+        return self.continues is not None and self.sip is None
 
     @property
     def has_rtp(self) -> bool:
@@ -145,7 +185,9 @@ class PacketRecord:
         elif pkt.haslayer("TCP"):
             src_port, dst_port = pkt["TCP"].sport, pkt["TCP"].dport
 
-        if self.has_sip:
+        if self.is_sip_part:
+            proto = "SIP"
+        elif self.has_sip:
             proto = "SIP/SDP" if self.sip.content_type() == "application/sdp" else "SIP"
         elif self.has_rtp:
             proto = "RTP"
@@ -166,7 +208,9 @@ class PacketRecord:
         else:
             proto = pkt.__class__.__name__
 
-        if self.sip is not None:
+        if self.is_sip_part:
+            info = f"Continues {self.continues.start_line}"
+        elif self.sip is not None:
             info = self.sip.start_line
             if self.sip.is_response():
                 method = self.sip.cseq_method()
@@ -234,8 +278,8 @@ class PacketRecord:
         if self._payload_state() == self._synced_payload:
             pass
         elif self.sip is not None:
-            new_payload = self.sip.serialize(fix_content_length=True)
-            self._set_raw_payload(new_payload)
+            message = self.sip.serialize(fix_content_length=True)
+            self._set_raw_payload(self.sip_before + self._own_part(message) + self.sip_after)
         elif self.rtp is not None:
             new_payload = serialize_rtp(self.rtp, self.rtp_media)
             self._set_raw_payload(new_payload)
@@ -258,6 +302,17 @@ class PacketRecord:
                     del layer.fields[f]
 
         finalize_packet(pkt)
+
+    def _own_part(self, message: bytes) -> bytes:
+        """The part of the message that goes in this packet. The end stays in
+        the later packets as it is, unless it's what was edited."""
+        if not self.sip_rest:
+            return message
+        if message.endswith(self.sip_rest):
+            return message[:-len(self.sip_rest)]
+        size = len(self.packet[Raw].load) - len(self.sip_before) - len(self.sip_after)
+        self.sip_rest = message[size:]
+        return message[:size]
 
     def _set_raw_payload(self, payload: bytes) -> None:
         pkt = self.packet
@@ -287,7 +342,12 @@ class PcapModel:
     def __init__(self) -> None:
         self.records: list[PacketRecord] = []
         self.path: str | None = None
+        # The records as loaded, to compare against. Edits replace records
+        # rather than changing them, so these stay as they were captured.
+        self.captured: list[PacketRecord] = self.records
         self.linktype: int | None = None
+        self._container: capture_file.PcapngFile | None = None
+        self._nanoseconds = False
         # Set when the capture's link-layer type isn't one Scapy has a
         # dissector for, so every packet loaded as opaque bytes instead of
         # being parsed into Ethernet/IP/etc. Surfaced by the GUI so this
@@ -301,27 +361,37 @@ class PcapModel:
         records: list[PacketRecord] = []
         unrecognized_count = 0
 
-        with PcapReader(path) as reader:
-            # Classic pcap readers expose a single top-level `linktype`;
-            # pcapng readers store one per interface (and may not populate
-            # `interfaces` until the file is fully read), so there's no
-            # single reliable value to report there - `None` just means
-            # "not applicable" rather than a real failure.
-            self.linktype = getattr(reader, "linktype", None)
-            for i, pkt in enumerate(reader):
+        container, nanoseconds, linktype = None, False, None
+        if capture_file.is_pcapng(path):
+            # Link-layer types belong to interfaces here, so there's no
+            # single one to report; None means "not applicable".
+            container, packets = capture_file.read_pcapng(path)
+            source = nullcontext()
+        else:
+            source = PcapReader(path)
+            linktype, nanoseconds = source.linktype, source.nano
+            packets = ((pkt, None) for pkt in source)
+        with source:
+            for i, (pkt, origin) in enumerate(packets):
                 if type(pkt) is Raw:
                     resolved = _try_redissect(bytes(pkt))
                     if resolved is not None:
+                        resolved.time, resolved.wirelen = pkt.time, pkt.wirelen
                         pkt = resolved
                     else:
                         unrecognized_count += 1
 
-                records.append(PacketRecord.from_packet(i, pkt))
+                record = PacketRecord.from_packet(i, pkt)
+                record.origin, record.linktype = origin, linktype
+                records.append(record)
                 if progress is not None and i % 250 == 249:
                     progress(i + 1)
+        tcp_stream.link(records)
 
-        self.records = records
+        self.records = self.captured = records
         self.path = path
+        self.linktype = linktype
+        self._container, self._nanoseconds = container, nanoseconds
 
         if unrecognized_count:
             if self.linktype is None:
@@ -338,8 +408,14 @@ class PcapModel:
         else:
             self.unrecognized_linktype_warning = None
 
-    def save(self, path: str, records: list[PacketRecord] | None = None) -> None:
-        """Write the capture, or just the given ``records``, to a file."""
+    @property
+    def is_pcapng(self) -> bool:
+        return self._container is not None
+
+    def save(self, path: str, records: list[PacketRecord] | None = None) -> str:
+        """Write the capture, or just the given ``records``, to a file: a
+        pcapng one if its name says so, otherwise pcap. Returns what the
+        chosen format had no room for, or an empty string."""
         if records is None:
             records = self.records
         # Packets nobody edited are written back byte-for-byte, including
@@ -348,4 +424,8 @@ class PcapModel:
             if record.is_modified():
                 record.apply_edits()
 
-        wrpcap(path, [r.packet for r in records])
+        if path.lower().endswith(".pcapng"):
+            capture_file.write_pcapng(path, records, self._container)
+            return ""
+        capture_file.write_pcap(path, records, self._nanoseconds)
+        return capture_file.loses_when_saved_as_pcap(self._container, records)

@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 from packetbender.core.edits import apply_changes, diff_records, would_change
 from packetbender.core.packet_filter import CaptureIndex, PacketView, quote
 from packetbender.core.pcap_model import PcapModel
+from packetbender.core.tcp_stream import message_positions, settle
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import SCOPE_ALL, SCOPE_FILTERED, SCOPE_SELECTED, SCOPE_THIS
 from packetbender.gui.filter_bar import FilterBar
@@ -48,6 +49,7 @@ from packetbender.gui.widgets import label, picture, set_state
 APP_NAME = "PacketBender"
 BASE_TITLE = "PacketBender — Packet Editor"
 PCAP_FILTER = "Packet captures (*.pcap *.pcapng *.cap);;All files (*)"
+SAVE_FILTERS = {".pcap": "PCAP files (*.pcap)", ".pcapng": "PCAPNG files (*.pcapng)"}
 
 MAX_UNDO = 100
 MAX_RECENT = 6
@@ -277,6 +279,7 @@ class MainWindow(QMainWindow):
         self.editor = PacketEditor()
         self.editor.edited.connect(self._on_edited)
         self.editor.close_requested.connect(self._close_editor)
+        self.editor.message_start_requested.connect(self._open_message_start)
         self.apply_bar = self.editor.apply_bar
         self.apply_bar.options_changed.connect(self._refresh_pending)
         self.apply_bar.apply_requested.connect(self._apply_pending)
@@ -469,14 +472,18 @@ class MainWindow(QMainWindow):
 
     def _ask_save_path(self, title: str, suffix: str) -> str:
         stem, _ext = os.path.splitext(self.model.path or "capture")
-        path, _ = QFileDialog.getSaveFileName(
+        # Suggest the format that was opened, as pcap can't hold everything
+        # a pcapng file can.
+        ext = ".pcapng" if self.model.is_pcapng else ".pcap"
+        filters = sorted(SAVE_FILTERS.values(), key=lambda f: f != SAVE_FILTERS[ext])
+        path, chosen = QFileDialog.getSaveFileName(
             self, title, self._save_path if suffix == "edited" and self._save_path
-            else f"{stem}_{suffix}.pcap", "PCAP files (*.pcap);;All files (*)",
+            else f"{stem}_{suffix}{ext}", ";;".join([*filters, "All files (*)"]),
         )
         if not path:
             return ""
         if not os.path.splitext(path)[1]:
-            path += ".pcap"
+            path += next((e for e, text in SAVE_FILTERS.items() if text == chosen), ext)
         return os.path.normpath(path)
 
     def _write(self, path: str, positions: set[int] | None = None) -> bool:
@@ -485,7 +492,7 @@ class MainWindow(QMainWindow):
         if positions is not None:
             records = [records[p] for p in sorted(positions)]
         try:
-            self.model.save(path, records)
+            lost = self.model.save(path, records)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Couldn't save", f"{path}\n\n{exc}")
             return False
@@ -494,7 +501,8 @@ class MainWindow(QMainWindow):
             self._saved_records = self.model.records
             self._remember_recent(path)
             self._refresh_state()
-        self.status.showMessage(f"Saved {len(records):,} packets to {path}")
+        note = f". The pcap format has no room for {lost}; save as .pcapng to keep them" if lost else ""
+        self.status.showMessage(f"Saved {_packets(len(records))} to {path}{note}")
         return True
 
     def _confirm_leaving(self) -> bool:
@@ -520,11 +528,27 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Changing the capture, with undo
     # ------------------------------------------------------------------
-    def _commit(self, records: list, description: str) -> None:
+    def _commit(self, records: list, description: str, message: str) -> bool:
+        """Switch to an edited version of the capture. TCP packets that
+        depend on the edited ones are updated along with them. Returns
+        False, changing nothing, if that fails or is cancelled."""
+        try:
+            with self._progress("Updating TCP connections", "Updated {:,} packets…") as progress:
+                records, extra = settle(self.model.records, records, progress)
+        except _Cancelled:
+            self.status.showMessage("Cancelled. No packets were changed.")
+            return False
+        except Exception as exc:  # noqa: BLE001 - scapy raises many types
+            self.status.showMessage(f"That edit can't be made: {exc}")
+            return False
         self._undo.append((description, self.model.records))
         del self._undo[:-MAX_UNDO]
         self._redo.clear()
         self._show_records(records)
+        if extra:
+            message += f" TCP numbering was updated in {_packets(extra)} to match."
+        self.status.showMessage(message)
+        return True
 
     def undo(self) -> None:
         if self.dirty:
@@ -581,8 +605,8 @@ class MainWindow(QMainWindow):
         self._commit(
             [r for i, r in enumerate(self.model.records) if i not in gone],
             f"delete {_packets(len(gone))}",
+            f"Deleted {_packets(len(gone))}. Ctrl+Z brings them back.",
         )
-        self.status.showMessage(f"Deleted {_packets(len(gone))}. Ctrl+Z brings them back.")
 
     def _duplicate_selected(self, clicked: int | None = None) -> None:
         chosen = set(self._target_positions(clicked))
@@ -593,14 +617,17 @@ class MainWindow(QMainWindow):
             records.append(record)
             if i in chosen:
                 records.append(copy.deepcopy(record))
-        self._commit(records, f"duplicate {_packets(len(chosen))}")
-        self.status.showMessage(f"Duplicated {_packets(len(chosen))}")
+        self._commit(records, f"duplicate {_packets(len(chosen))}",
+                     f"Duplicated {_packets(len(chosen))}.")
 
     def _revert_selected(self, clicked: int | None = None) -> None:
-        records = list(self.model.records)
+        # A SIP message over several TCP packets only makes sense as a whole.
+        targets = {
+            q for p in self._target_positions(clicked)
+            for q in message_positions(self.model.records, p)
+        }
         chosen = [
-            p for p in self._target_positions(clicked)
-            if self.packet_table.source.summary(p)["modified"]
+            p for p in sorted(targets) if self.packet_table.source.summary(p)["modified"]
         ]
         if not chosen:
             return
@@ -611,8 +638,8 @@ class MainWindow(QMainWindow):
         records = list(self.model.records)
         for p in chosen:
             records[p] = records[p].reverted()
-        self._commit(records, f"revert {_packets(len(chosen))}")
-        self.status.showMessage(f"Reverted {_packets(len(chosen))} to what was captured")
+        self._commit(records, f"revert {_packets(len(chosen))}",
+                     f"Reverted {_packets(len(chosen))} to what was captured.")
 
     # ------------------------------------------------------------------
     # The edit in progress
@@ -707,9 +734,8 @@ class MainWindow(QMainWindow):
         if not changed:
             return False
         what = changes[0].label if len(changes) == 1 else f"{len(changes)} edits"
-        self._commit(records, f"{what} on {_packets(changed)}")
-        self.status.showMessage(f"Changed {_packets(changed)}. Ctrl+Z to undo.")
-        return True
+        return self._commit(records, f"{what} on {_packets(changed)}",
+                            f"Changed {_packets(changed)}. Ctrl+Z to undo.")
 
     def _settle(self) -> bool:
         """Apply the edit in progress to its own packet before moving on,
@@ -753,6 +779,10 @@ class MainWindow(QMainWindow):
             self.editor.show()
             total = self.splitter.width()
             self.splitter.setSizes([int(total * 0.56), int(total * 0.44)])
+
+    def _open_message_start(self) -> None:
+        self._open_editor(message_positions(self.model.records, self.current_index)[0])
+        self.packet_table.highlight([self.current_index])
 
     def _close_editor(self) -> None:
         if self._settle():
@@ -881,7 +911,8 @@ class MainWindow(QMainWindow):
         many = f" {len(targets):,} packets" if len(targets) > 1 else ""
         add(f"Duplicate{many}", lambda: self._duplicate_selected(position), "copy")
         add(f"Revert{many} to captured", lambda: self._revert_selected(position), "revert",
-            any(source.summary(p)["modified"] for p in targets))
+            any(source.summary(p)["modified"] for t in targets
+                for p in message_positions(self.model.records, t)))
         add(f"Delete{many}", lambda: self._delete_selected(position), "trash")
         menu.exec(where)
 

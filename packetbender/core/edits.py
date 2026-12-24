@@ -397,6 +397,8 @@ class RtpChange(Change):
 # Payload access shared by every kind of record
 # ----------------------------------------------------------------------
 def payload_kind(record) -> str | None:
+    if record.is_sip_part:
+        return None  # edited where the message starts
     if record.has_sip:
         return "sip"
     if record.has_rtp:
