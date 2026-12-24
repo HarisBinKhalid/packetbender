@@ -8,7 +8,7 @@ filtered; use ``position_at_row`` / ``row_of`` to convert.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from PyQt6.QtCore import (
     QAbstractTableModel,
@@ -39,6 +39,18 @@ COLUMN_DEFS = (
     ("info", "Info", True, False, 90),
 )
 _KEYS = [c[0] for c in COLUMN_DEFS]
+
+
+def _format_time(timestamp: float) -> str:
+    """Date and time in the local zone. Windows can't convert timestamps
+    around or before 1970, which hand-made captures often have, so those are
+    shown in UTC."""
+    try:
+        when, zone = datetime.fromtimestamp(timestamp), ""
+    except (OSError, OverflowError, ValueError):
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        when, zone = epoch + timedelta(seconds=timestamp), " UTC"
+    return when.strftime("%Y-%m-%d %H:%M:%S.%f") + zone
 
 
 class PacketTableModel(QAbstractTableModel):
@@ -138,8 +150,7 @@ class PacketTableModel(QAbstractTableModel):
             if key == "index" and modified:
                 return "Edited since it was captured"
             if key == "time":
-                when = datetime.fromtimestamp(self._summaries[position]["time"])
-                return when.strftime("%Y-%m-%d %H:%M:%S.%f")
+                return _format_time(self._summaries[position]["time"])
             if key == "info":
                 return self._summaries[position]["info"] or None
         return None

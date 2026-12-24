@@ -176,7 +176,9 @@ class MainWindow(QMainWindow):
         row.addWidget(more)
         row.addSpacing(12)
         self.undo_action = add("Undo", "undo", "Undo", self.undo, std.Undo, show_text=False)
-        self.redo_action = add("Redo", "redo", "Redo", self.redo, std.Redo, show_text=False)
+        self.redo_action = add("Redo", "redo", "Redo", self.redo, show_text=False)
+        # Qt's default differs between Linux and Windows; accept both.
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
         row.addStretch()
         self.file_label = label(name="muted")
         row.addWidget(self.file_label)
@@ -331,6 +333,7 @@ class MainWindow(QMainWindow):
             self.open_file(path)
 
     def open_file(self, path: str) -> bool:
+        path = os.path.normpath(path)  # Qt uses forward slashes on Windows too
         if not self._confirm_leaving():
             return False
 
@@ -404,7 +407,9 @@ class MainWindow(QMainWindow):
 
     def _remember_recent(self, path: str) -> None:
         path = os.path.abspath(path)
-        recent = [path] + [p for p in self._recent() if p != path]
+        # Windows paths that differ only in case are the same file.
+        same = os.path.normcase(path)
+        recent = [path] + [p for p in self._recent() if os.path.normcase(p) != same]
         self.settings.setValue("recent", recent[:MAX_RECENT])
         self._refresh_recent()
 
@@ -478,9 +483,11 @@ class MainWindow(QMainWindow):
             self, title, self._save_path if suffix == "edited" and self._save_path
             else f"{stem}_{suffix}.pcap", "PCAP files (*.pcap);;All files (*)",
         )
-        if path and not os.path.splitext(path)[1]:
+        if not path:
+            return ""
+        if not os.path.splitext(path)[1]:
             path += ".pcap"
-        return path
+        return os.path.normpath(path)
 
     def _write(self, path: str, positions: set[int] | None = None) -> bool:
         """Save everything, or a separate copy of just some positions."""

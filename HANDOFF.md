@@ -30,6 +30,30 @@ kept genuinely up to date, not an afterthought. `README.md` covers user-facing
 usage. This file covers what those two don't: internal design reasoning,
 traps for the next editor, and workflow/process notes.
 
+## Linux and Windows are both supported
+
+**Every change must work on both.** This is a standing requirement from the
+user, not a nice-to-have. The app is one codebase with no per-OS branches;
+keep it that way where possible. When making a change:
+
+- **Paths**: use `os.path`, never hard-coded separators or locations. Qt
+  returns forward slashes on Windows, so normalize what file dialogs and
+  drops give you. Windows file names ignore case.
+- **Files**: close them promptly. Windows can't overwrite or delete an open
+  file. Pass `encoding="utf-8"` for text, as the Windows default differs.
+- **Time**: `datetime.fromtimestamp()` raises on Windows for timestamps
+  around or before 1970. Use `_format_time()` in `packet_table.py`.
+- **Shortcuts and fonts**: `QKeySequence.StandardKey` and system fonts differ
+  by OS. Set both explicitly where it matters (see redo, `mono_font()`).
+- **Scapy**: don't rely on names from `/etc/services` or on a capture driver
+  (Npcap) being installed.
+- **Build scripts**: change `build.sh` and `build.ps1` together. They share
+  `packetbender.spec`. `build.ps1` must keep CRLF line endings.
+- **Docs**: give commands for both when they differ.
+- **Verify**: CI runs the tests and builds and launches the executable on
+  both. A change isn't done until both pass. If you only tested one OS
+  locally, say so.
+
 ## Architecture
 
 ```
@@ -185,7 +209,8 @@ underlying traps are non-obvious and easy to reintroduce.
   windows after each test (leftovers make every later test slower).
 - A `$DISPLAY` is available in this environment so real `QApplication`
   instances work in tests without needing `QT_QPA_PLATFORM=offscreen`.
-- Run everything: `.venv/bin/python -m pytest -q` (venv already has
+- Run everything: `.venv/bin/python -m pytest -q`, or on Windows
+  `.venv\Scripts\python -m pytest -q` (venv already has
   scapy/PyQt6/pytest installed — don't recreate it unless it's missing).
 - **When fixing a reported bug, reproduce it first against the real
   capture file** (or a synthetic packet crafted to match the exact failure
@@ -200,10 +225,10 @@ The project is published at https://github.com/HarisBinKhalid/packetbender
 
 `.github/workflows/tests.yml` runs on every push and pull request to
 `master`:
-- the test suite on Python 3.10, 3.11 and 3.12, with
-  `QT_QPA_PLATFORM=offscreen`
-- a smoke test that builds the standalone executable with `build.sh` and
-  checks that it launches
+- the test suite on Linux and Windows, each with Python 3.10, 3.11 and
+  3.12, with `QT_QPA_PLATFORM=offscreen`
+- a smoke test on both that builds the standalone executable (`build.sh` /
+  `build.ps1`) and checks that it launches
 
 CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
 there, so `import packetbender` only resolves when the repo root is on
@@ -216,6 +241,7 @@ there, so `import packetbender` only resolves when the repo root is on
   implementation + verification, not a design proposal to review first.
 - Wants bugs *reproduced against real data* before being called fixed, not
   just "should work" reasoning from reading the code.
+- Every change must support both Linux and Windows (see the section above).
 - Comfortable with git commits happening per logical change without asking
   each time (this session made ~15 commits, one per feature/fix, all with
   descriptive bodies) — but has not given standing approval for

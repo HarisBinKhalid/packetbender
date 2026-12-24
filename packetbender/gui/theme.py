@@ -106,6 +106,12 @@ def apply(name: str) -> None:
 
 def mono_font() -> QFont:
     font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    # Windows reports Courier New here; prefer its modern fonts if present.
+    installed = set(QFontDatabase.families())
+    for family in ("Cascadia Mono", "Consolas"):
+        if family in installed:
+            font = QFont(family)
+            break
     font.setPointSizeF(QApplication.font().pointSizeF())
     return font
 

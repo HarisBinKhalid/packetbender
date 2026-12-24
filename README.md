@@ -116,7 +116,7 @@ packetbender
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open / save / save as |
 | Ctrl+F | Search packets (Enter to apply, Esc to clear) |
 | Ctrl+Enter | Apply the edit |
-| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | Undo / redo |
 | Enter / Delete | Edit / delete the selected packets |
 
 ## Standalone executable (no Python/terminal needed to run)

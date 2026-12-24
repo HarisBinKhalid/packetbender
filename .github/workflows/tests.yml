@@ -9,10 +9,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12"]
 
     steps:
@@ -27,6 +31,7 @@ jobs:
       # PyQt6 needs these even with the offscreen platform plugin (no real
       # display in CI) - the GUI tests construct a real QApplication.
       - name: Install Qt system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -59,7 +64,11 @@ jobs:
     # Catches packaging regressions (e.g. a missing `collect_submodules`
     # entry in packetbender.spec) that unit tests can't see, by actually
     # building the standalone executable and confirming it launches.
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +79,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Qt system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -86,10 +96,30 @@ jobs:
             libxcb-xinerama0 \
             libxcb-xfixes0
 
-      - name: Build standalone executable
+      - name: Build standalone executable (Linux)
+        if: runner.os == 'Linux'
         run: ./build.sh
 
-      - name: Verify the executable launches without crashing
+      - name: Build standalone executable (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Verify the executable launches without crashing (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $app = Start-Process ./dist/packetbender.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) {
+            throw "packetbender exited within 15s of launch - likely a packaging/import failure"
+          }
+          Get-Process packetbender | Stop-Process -Force
+
+      - name: Verify the executable launches without crashing (Linux)
+        if: runner.os == 'Linux'
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
