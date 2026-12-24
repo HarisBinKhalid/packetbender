@@ -8,7 +8,10 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The Linux job names below are required status checks for master. If they
+  # change, pull requests wait forever for checks that never report.
   test:
+    name: ${{ matrix.os == 'ubuntu-latest' && format('test ({0})', matrix.python-version) || format('test ({0}, Windows)', matrix.python-version) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -61,6 +64,7 @@ jobs:
         run: python -m pytest -q
 
   build-smoke-test:
+    name: ${{ matrix.os == 'ubuntu-latest' && 'build-smoke-test' || 'build-smoke-test (Windows)' }}
     # Catches packaging regressions (e.g. a missing `collect_submodules`
     # entry in packetbender.spec) that unit tests can't see, by actually
     # building the standalone executable and confirming it launches.

@@ -239,6 +239,11 @@ The project is published at https://github.com/HarisBinKhalid/packetbender
 - a smoke test on both that builds the standalone executable (`build.sh` /
   `build.ps1`) and checks that it launches
 
+`master` is protected: changes go through a pull request, and the checks
+`test (3.10)`, `test (3.11)`, `test (3.12)` and `build-smoke-test` must pass.
+Keep those job names. The Windows jobs run too but aren't required by the rule,
+so check them yourself before merging.
+
 CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
 there, so `import packetbender` only resolves when the repo root is on
 `sys.path`.
