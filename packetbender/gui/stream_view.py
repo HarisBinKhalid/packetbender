@@ -10,10 +10,12 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QPushButton,
+    QScrollBar,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -34,61 +36,166 @@ COLUMNS = (
 )
 
 
-class Timeline(QWidget):
-    """Streams over time: where packets are, and where they're missing or
-    edited."""
+class _Strips(QWidget):
+    """The drawing of a ``Timeline``: ``shown`` seconds from ``offset``."""
+    zoom_requested = pyqtSignal(float, float)  # by how much, and around which time
+    scroll_requested = pyqtSignal(float)  # by how many seconds
 
     def __init__(self) -> None:
         super().__init__()
-        self._strips: list[tuple[str, RtpStream | None, set[int]]] = []
+        self.strips: list[tuple[str, RtpStream | None, set[int]]] = []
+        self.start = 0.0
+        self.offset = 0.0
+        self.shown = 1.0
 
-    def show_streams(self, strips: list[tuple]) -> None:
-        """``strips`` holds (name, stream or None, edited places in its
-        ``packets``)."""
-        self._strips = strips
-        self.setFixedHeight(24 + 34 * max(len(strips), 1))
-        self.update()
+    def area(self) -> tuple[int, int]:
+        """Where the strips start, and how wide they are."""
+        names = [self.fontMetrics().horizontalAdvance(s[0]) for s in self.strips]
+        left = 16 + max(names, default=0)
+        return left, max(self.width() - left - 14, 1)
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
+        if not any(stream for _name, stream, _edited in self.strips):
+            return
         painter = QPainter(self)
         colors = theme.current()
-        streams = [s for _name, s, _e in self._strips if s is not None]
-        if not streams:
-            return
-        start = min(s.start for s in streams)
-        length = max(max(s.start + s.duration for s in streams) - start, 0.001)
-        left = 16 + max(painter.fontMetrics().horizontalAdvance(s[0]) for s in self._strips)
-        width = max(self.width() - left - 14, 1)
-        for row, (name, stream, edited) in enumerate(self._strips):
+        left, width = self.area()
+        begin = self.start + self.offset
+        for row, (name, stream, edited) in enumerate(self.strips):
             top = 4 + row * 34
             painter.setPen(QColor(colors.muted))
             painter.drawText(QRectF(0, top, left - 8, 26), Qt.AlignmentFlag.AlignLeft
                              | Qt.AlignmentFlag.AlignVCenter, name)
-            painter.fillRect(QRectF(left, top, width, 26), QColor(colors.raised))
+            strip = QRectF(left, top, width, 26)
+            painter.fillRect(strip, QColor(colors.raised))
             if stream is None:
                 continue
             # One colour per pixel column; what matters most wins.
             marks: dict[int, int] = {}
             lost = stream.lost_before
             for i, packet in enumerate(stream.packets):
-                x = int((packet.time - start) / length * (width - 1))
-                marks[x] = max(marks.get(x, 0), 1 if i in edited else 0)
-                if i in lost:
-                    marks[x] = 2
+                x = int((packet.time - begin) / self.shown * (width - 1))
+                if 0 <= x < width:
+                    marks[x] = max(marks.get(x, 0), 2 if i in lost else 1 if i in edited else 0)
+            painter.setClipRect(strip)
             gap = QColor(colors.danger)
             gap.setAlpha(110)
             for i in lost:
-                a, b = ((stream.packets[n].time - start) / length * width for n in (i - 1, i))
-                painter.fillRect(QRectF(left + a, top, max(b - a, 2), 26), gap)
+                a, b = ((stream.packets[n].time - begin) / self.shown * width
+                        for n in (i - 1, i))
+                if b >= 0 and a <= width:
+                    painter.fillRect(QRectF(left + a, top, max(b - a, 2), 26), gap)
             shades = [colors.protocol_color("RTP"), colors.edited, colors.danger]
             for x, level in sorted(marks.items(), key=lambda m: m[1]):
                 painter.fillRect(QRectF(left + x, top, 2 if level == 2 else 1.4, 26),
                                  QColor(shades[level]))
+            painter.setClipping(False)
         painter.setPen(QColor(colors.muted))
-        below = QRectF(left, 2 + 34 * len(self._strips), width, 20)
-        painter.drawText(below, Qt.AlignmentFlag.AlignLeft, "0 s")
-        painter.drawText(below, Qt.AlignmentFlag.AlignRight, clock(length))
+        below = QRectF(left, 2 + 34 * len(self.strips), width, 20)
+        painter.drawText(below, Qt.AlignmentFlag.AlignLeft, clock(self.offset))
+        painter.drawText(below, Qt.AlignmentFlag.AlignRight, clock(self.offset + self.shown))
         painter.drawText(below, Qt.AlignmentFlag.AlignHCenter, "amber: edited    red: missing")
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt override
+        turn, modifiers = event.angleDelta(), event.modifiers()
+        if modifiers & Qt.KeyboardModifier.ControlModifier and turn.y():
+            left, width = self.area()
+            at = min(max((event.position().x() - left) / width, 0), 1)
+            self.zoom_requested.emit(1.25 ** (turn.y() / 120), self.offset + at * self.shown)
+            return
+        # Some systems already turn Shift and the wheel into a sideways scroll.
+        across = turn.x() or (
+            turn.y() if modifiers & Qt.KeyboardModifier.ShiftModifier else 0
+        )
+        if across:
+            self.scroll_requested.emit(-across / 120 * self.shown / 10)
+        else:
+            event.ignore()
+
+
+class Timeline(QWidget):
+    """Streams over time: where packets are, and where they're missing or
+    edited. Long ones can be zoomed into and scrolled."""
+
+    SHORTEST = 0.2  # seconds shown when zoomed in all the way
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.length = 0.001
+        self.strips = _Strips()
+        self.strips.setToolTip("Ctrl+wheel to zoom, Shift+wheel to scroll")
+        self.strips.zoom_requested.connect(self.zoom)
+        self.strips.scroll_requested.connect(
+            lambda seconds: self._show_from(self.strips.offset + seconds)
+        )
+        self.bar = QScrollBar(Qt.Orientation.Horizontal)
+        self.bar.setAccessibleName("Scroll the timeline")
+        self.bar.valueChanged.connect(self._on_scrolled)
+        self.zoom_out, self.zoom_in, self.fit = QToolButton(), QToolButton(), QToolButton()
+        row = QHBoxLayout()
+        row.setSpacing(2)
+        row.addWidget(self.bar, 1)
+        for button, text, name, slot in (
+            (self.zoom_out, "−", "Zoom out", lambda: self.zoom(0.5)),
+            (self.zoom_in, "+", "Zoom in", lambda: self.zoom(2)),
+            (self.fit, "Fit", "Show the whole timeline", lambda: self.zoom(0)),
+        ):
+            button.setText(text)
+            button.setToolTip(name)
+            button.setAccessibleName(name)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        layout.addWidget(self.strips)
+        layout.addLayout(row)
+        self.show_streams([])
+
+    def show_streams(self, strips: list[tuple]) -> None:
+        """``strips`` holds (name, stream or None, edited places in its
+        ``packets``). The zoom is kept if they cover the same time."""
+        streams = [s for _name, s, _edited in strips if s is not None]
+        start = min((s.start for s in streams), default=0.0)
+        length = max(max((s.start + s.duration for s in streams), default=0.0) - start, 0.001)
+        self.strips.strips = strips
+        self.strips.setFixedHeight(24 + 34 * max(len(strips), 1))
+        if (start, length) != (self.strips.start, self.length):
+            self.strips.start, self.length, self.strips.shown = start, length, length
+            self.strips.offset = 0.0
+        self._show_from(self.strips.offset)
+
+    def zoom(self, factor: float, around: float | None = None) -> None:
+        """Zoom in by ``factor``, or show everything if it's 0. ``around``
+        is a time that stays in place; the middle if not given."""
+        old = self.strips.shown
+        new = self.length if not factor else min(
+            max(old / factor, min(self.SHORTEST, self.length)), self.length
+        )
+        if around is None:
+            around = self.strips.offset + old / 2
+        self.strips.shown = new
+        self._show_from(around - (around - self.strips.offset) * new / old)
+
+    def _show_from(self, offset: float) -> None:
+        shown = self.strips.shown
+        self.strips.offset = min(max(offset, 0.0), self.length - shown)
+        self.bar.blockSignals(True)  # it counts whole milliseconds
+        self.bar.setRange(0, int((self.length - shown) * 1000))
+        self.bar.setPageStep(max(int(shown * 1000), 1))
+        self.bar.setSingleStep(max(int(shown * 100), 1))
+        self.bar.setValue(int(self.strips.offset * 1000))
+        self.bar.blockSignals(False)
+        zoomed = shown < self.length
+        self.bar.setEnabled(zoomed)
+        self.zoom_out.setEnabled(zoomed)
+        self.fit.setEnabled(zoomed)
+        self.zoom_in.setEnabled(shown > self.SHORTEST)
+        self.strips.update()
+
+    def _on_scrolled(self, value: int) -> None:
+        self.strips.offset = min(value / 1000, self.length - self.strips.shown)
+        self.strips.update()
 
 
 class StreamPacketModel(QAbstractTableModel):

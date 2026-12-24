@@ -15,7 +15,7 @@ NOW, BOTH, CAPTURED = "now", "both", "captured"
 
 
 def clock(seconds: float) -> str:
-    minutes, rest = divmod(max(seconds, 0), 60)
+    minutes, rest = divmod(round(max(seconds, 0), 1), 60)
     return f"{int(minutes)}:{rest:04.1f}" if minutes else f"{rest:.1f} s"
 
 

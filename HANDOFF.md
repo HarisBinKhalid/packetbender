@@ -191,6 +191,11 @@ changed) with `model.records`. Packets are matched by `record.index`, which
 copies keep, so a stream is still the same one after its SSRC and ports change.
 Calls are found by Call-ID, and streams are tied to calls by the addresses in SDP.
 
+**In the Calls view, a click only chooses** a message or stream; a double-click
+or Enter opens the editor, and a stream's right-click menu is the only way to the
+RTP streams view. A click must not scroll the diagram, or the second half of a
+double-click lands on another line (`Ladder.mark()` against `set_current()`).
+
 **SDP follows a stream edit** through `sdp_sync.py`, which edits only the lines
 that must change. An address shared by several media descriptions isn't changed
 under the others, and the sender's payload types stay if the stream coming back

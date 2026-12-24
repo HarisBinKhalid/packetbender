@@ -46,7 +46,8 @@ value.
   if you like. Changed, added and deleted messages are marked, with a summary of
   what changed. Double-click a message to edit it, or right-click an RTP stream
   to go to it.
-- **RTP streams view**: loss, jitter, codec and a timeline for each stream,
+- **RTP streams view**: loss, jitter, codec and a timeline for each stream
+  (Ctrl+wheel zooms, Shift+wheel scrolls),
   before and after your edits. Tick several streams, or use Shift+click and
   Ctrl+click, to compare them. **Edit stream** changes the whole stream at once:
   SSRC, payload type, numbering, addresses, or the audio itself (silence or a WAV

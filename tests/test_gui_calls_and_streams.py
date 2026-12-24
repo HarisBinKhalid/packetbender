@@ -1,11 +1,13 @@
 """The calls and RTP streams views, and editing from them."""
 
 import pytest
-from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from scapy.utils import wrpcap
 
+from packetbender.gui.call_view import clock
 from packetbender.gui.main_window import MainWindow
 from tests.test_calls import call_packets
 from tests.test_rtp_tools import _wav
@@ -314,3 +316,46 @@ def test_the_question_about_the_sdp(window, monkeypatch):
                     button.click()
         monkeypatch.setattr(QMessageBox, "exec", press)
         assert editor._ask_about_sdp(2) is answer
+
+
+def _wheel(widget, x, turn, modifier):
+    at = QPointF(x, 10)
+    QApplication.sendEvent(widget, QWheelEvent(
+        at, widget.mapToGlobal(at), QPoint(), QPoint(0, turn), Qt.MouseButton.NoButton, modifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    ))
+
+
+def test_lengths_round_up_to_whole_minutes():
+    assert [clock(s) for s in (0, 59.94, 59.98, 599.98)] == ['0.0 s', '59.9 s', '1:00.0', '10:00.0']
+
+
+def test_zooming_the_timeline(window):
+    view = _streams(window)
+    line, strips = view.timeline, view.timeline.strips
+    whole = line.length
+    assert strips.shown == whole and not line.bar.isEnabled() and not line.fit.isEnabled()
+    line.zoom_in.click()
+    if whole > 2 * line.SHORTEST:
+        assert strips.shown == pytest.approx(whole / 2)
+    assert strips.shown < whole and line.bar.isEnabled()
+    line.bar.setValue(line.bar.maximum())
+    assert strips.offset + strips.shown == pytest.approx(whole, abs=0.002)
+    window.grab()
+
+    # An edit that leaves the times alone keeps the zoom.
+    kept = strips.offset, strips.shown
+    view.editor.ssrc.setText("5")
+    view.editor.apply_btn.click()
+    assert (strips.offset, strips.shown) == kept
+
+    _wheel(strips, 100, 120, Qt.KeyboardModifier.ShiftModifier)
+    assert strips.offset < kept[0]
+    line.fit.click()
+    assert (strips.offset, strips.shown) == (0, whole)
+    left, width = strips.area()
+    _wheel(strips, left + width, 120, Qt.KeyboardModifier.ControlModifier)
+    assert strips.shown < whole and strips.offset + strips.shown == pytest.approx(whole)
+    for _ in range(20):
+        line.zoom_in.click()
+    assert strips.shown == pytest.approx(line.SHORTEST) and not line.zoom_in.isEnabled()

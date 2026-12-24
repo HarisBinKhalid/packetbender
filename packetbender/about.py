@@ -68,6 +68,8 @@ FEATURES = (
     )),
     Topic("streams", "Work with RTP streams", (
         ("Check quality", "Open RTP streams for loss, jitter, gaps and a timeline."),
+        ("Look closely at a long stream", "Zoom the timeline with its buttons or Ctrl+wheel, and "
+         "scroll it with Shift+wheel."),
         ("Compare several streams", "Tick their checkboxes, or use Shift+click and Ctrl+click."),
         ("Edit a whole stream", "Change the SSRC, payload type, numbering, addresses and ports "
          "of every packet in it."),
