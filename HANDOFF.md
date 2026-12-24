@@ -76,7 +76,7 @@ packetbender/
     capture_file.py            # pcap and pcapng readers and writers (byte level)
     tcp_stream.py               # TCP renumbering, SIP messages spanning packets
     calls.py                     # Calls and RTP streams, and comparing two versions
-    rtp_tools.py                 # Edits to a whole RTP stream, G.711, WAV reading
+    rtp_tools.py, sdp_sync.py    # Edits to a whole RTP stream, G.711, WAV; its SDP
   gui/
     main_window.py            # Files, undo history, filtering, applying edits
     packet_table.py            # Packet list (table model + sort/filter proxy)
@@ -182,6 +182,11 @@ editing only the original leaves the copy as it was.
 changed) with `model.records`. Packets are matched by `record.index`, which
 copies keep, so a stream is still the same one after its SSRC and ports change.
 Calls are found by Call-ID, and streams are tied to calls by the addresses in SDP.
+
+**SDP follows a stream edit** through `sdp_sync.py`, which edits only the lines
+that must change. An address shared by several media descriptions isn't changed
+under the others, and the sender's payload types stay if the stream coming back
+still uses them.
 
 **pcapng**: every block of the file is kept and packets point to theirs
 (`record.origin`). Only edited packets are rebuilt. Packet times are copied from

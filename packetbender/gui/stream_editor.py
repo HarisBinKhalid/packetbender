@@ -12,13 +12,14 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from packetbender.core.calls import STATIC_CODECS
+from packetbender.core.calls import STATIC_CODECS, Analysis
 from packetbender.core.rtp_tools import (
     SAMPLE_RATE,
     StreamEdit,
@@ -28,19 +29,21 @@ from packetbender.core.rtp_tools import (
     plan,
     read_wav,
 )
+from packetbender.core.sdp_sync import plan_sdp, way_back
 from packetbender.gui.widgets import CheckBox, ComboBox, label, set_state
 
 KEEP, SILENCE, WAV = "keep", "silence", "wav"
 
 
 class StreamEditor(QWidget):
-    apply_requested = pyqtSignal(object, object)  # RtpStream, StreamEdit
+    # RtpStream, StreamEdit, whether to update the SDP
+    apply_requested = pyqtSignal(object, object, bool)
 
     def __init__(self) -> None:
         super().__init__()
         self._stream = None
-        self._records: list = []
-        self._streams: list = []
+        self._analysis = Analysis([], [], [])
+        self._call = None  # the stream's
         self._samples = None
         self._loading = False
         self._originals: dict[QLineEdit, str] = {}
@@ -91,7 +94,6 @@ class StreamEditor(QWidget):
             port.setMaximumWidth(80)
         self._add("Source", self.src, self.sport)
         self._add("Destination", self.dst, self.dport)
-        self._add("", label("The SDP in the call's SIP messages isn't changed.", "muted"))
 
         self._heading("AUDIO")
         self.audio = ComboBox()
@@ -104,6 +106,12 @@ class StreamEditor(QWidget):
         self._add("", self.audio_note)
         form.setRowStretch(self._row, 1)
 
+        self.update_sdp = CheckBox("Also update the SDP in the call's SIP messages")
+        self.update_sdp.setToolTip(
+            "SDP tells each side of a call where to send media and what the payload types mean"
+        )
+        self.update_sdp.toggled.connect(self._refresh)
+        outer.addWidget(self.update_sdp)
         self.preview = label(wrap=True)
         self.error = label(name="error", wrap=True)
         outer.addWidget(self.preview)
@@ -144,8 +152,10 @@ class StreamEditor(QWidget):
     def show_stream(self, stream, analysis) -> None:
         """Start afresh. ``analysis`` is None to keep the current one."""
         if analysis is not None:
-            self._records, self._streams = analysis.records, analysis.streams
+            self._analysis = analysis
         self._stream = stream
+        self._call = self._analysis.call_of(stream) if stream is not None else None
+        self.update_sdp.setVisible(self._call is not None)
         self.setEnabled(stream is not None)
         self._loading = True
         self.from_type.clear()
@@ -186,7 +196,7 @@ class StreamEditor(QWidget):
                 self.audio.addItem("Silence", SILENCE)
                 self.audio.addItem("A WAV file…", WAV)
             codec = self._stream.codec(number)
-            for other in self._streams:
+            for other in self._analysis.streams:
                 for theirs in other.payload_types:
                     if other is not self._stream and other.codec(theirs) == codec:
                         self.audio.addItem(
@@ -262,7 +272,7 @@ class StreamEditor(QWidget):
             src=self._address(self.src), sport=self._number(self.sport, 0xFFFF),
             dst=self._address(self.dst), dport=self._number(self.dport, 0xFFFF),
             samples=() if source == SILENCE else self._samples if source == WAV else None,
-            copy_from=media_of(self._records, *source) if isinstance(source, tuple) else (),
+            copy_from=media_of(self._analysis.records, *source) if isinstance(source, tuple) else (),
             repeat=self.repeat.isChecked(),
         )
         target = self._conversion(edit)
@@ -319,11 +329,49 @@ class StreamEditor(QWidget):
             a, b = [(getattr(p[0], name), getattr(p[-1], name)) for p in (old, new)]
             if a != b:
                 lines.append(f"{title}:  {a[0]} – {a[1]}  →  {b[0]} – {b[1]}")
+        messages = self._sdp_messages(edit)
+        if messages:
+            told = f"{messages} SIP message{'' if messages == 1 else 's'}"
+            if self.update_sdp.isChecked():
+                count += messages
+                lines.append(f"SDP:  updated in {told}")
+                back = way_back(self._call, self._stream)
+                if back is not None and (edit.src is not None or edit.sport is not None):
+                    lines.append(f"The stream coming back still goes to {back.dst}:{back.dport}. "
+                                 "Edit it too if it should follow.")
+            else:
+                lines.append(f"SDP:  {told} will still describe the stream as it was")
         self.preview.setText("\n".join(lines))
         self.preview.setVisible(bool(lines))
         self.reset_btn.setEnabled(True)
         self.apply_btn.setEnabled(count > 0)
         self.apply_btn.setText(f"Apply to {count:,} packet{'' if count == 1 else 's'}")
 
+    def _sdp_messages(self, edit: StreamEdit) -> int:
+        return len(plan_sdp(self._analysis.records, self._call, self._stream, edit))
+
     def _apply(self) -> None:
-        self.apply_requested.emit(self._stream, self.read())
+        edit, update = self.read(), self.update_sdp.isChecked()
+        messages = 0 if update else self._sdp_messages(edit)
+        if messages:
+            update = self._ask_about_sdp(messages)
+            if update is None:
+                return
+        self.apply_requested.emit(self._stream, edit, update)
+
+    def _ask_about_sdp(self, messages: int) -> bool | None:
+        """Whether to update the SDP; None to cancel."""
+        box = QMessageBox(self.window())
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Update the SDP too?")
+        box.setText("The call's SDP will no longer match this stream.")
+        box.setInformativeText(
+            f"{messages} SIP message{' describes' if messages == 1 else 's describe'} "
+            "the address, port or payload type you're changing."
+        )
+        update = box.addButton("Update SDP too", QMessageBox.ButtonRole.AcceptRole)
+        leave = box.addButton("Leave SDP as it is", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(update)
+        box.exec()
+        return {update: True, leave: False}.get(box.clickedButton())

@@ -3,7 +3,7 @@
 import pytest
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog
+from PyQt6.QtWidgets import QFileDialog, QMessageBox
 from scapy.utils import wrpcap
 
 from packetbender.gui.main_window import MainWindow
@@ -104,6 +104,7 @@ def test_audio_choices(window, tmp_path, monkeypatch):
     editor.new_type.setText("8")
     assert not editor.convert.isHidden()
     editor.convert.setChecked(True)
+    editor.update_sdp.setChecked(True)
     editor.apply_btn.click()
     media = [r for r in window.model.records if r.has_rtp]
     assert {r.rtp.payload_type for r in media} == {8}
@@ -210,3 +211,51 @@ def test_comparing_several_streams(several):
     assert view.table.chosen() == [0, 1, 3]
     view.table.choose([1])
     assert view.tabs.isTabEnabled(2) and view.packets.isColumnHidden(1)
+
+
+def _sdp_ports(window):
+    return [line for r in window.model.records if r.has_sip
+            for line in r.sip.body.decode().split("\r\n") if line.startswith("m=")]
+
+
+def test_updating_the_sdp_with_a_stream(window, monkeypatch):
+    editor = _streams(window).editor
+    assert not editor.update_sdp.isHidden()
+    editor.dport.setText("7000")
+    assert "1 SIP message will still describe" in editor.preview.text()
+    asked = []
+    monkeypatch.setattr(editor, "_ask_about_sdp", lambda n: asked.append(n))  # cancel
+    editor.apply_btn.click()
+    assert asked == [1] and not window._undo
+    monkeypatch.setattr(editor, "_ask_about_sdp", lambda n: False)
+    editor.apply_btn.click()
+    assert _sdp_ports(window)[1].startswith("m=audio 6000")
+    window.undo()
+
+    editor.dport.setText("7000")
+    monkeypatch.setattr(editor, "_ask_about_sdp", lambda n: pytest.fail("asked"))
+    editor.update_sdp.setChecked(True)
+    assert editor.apply_btn.text() == "Apply to 21 packets"
+    editor.apply_btn.click()
+    assert _sdp_ports(window)[1].startswith("m=audio 7000")
+    window.undo()  # one step for both
+    assert not any(r.differs for r in window.model.records)
+
+    # Nothing to ask when the SDP isn't affected.
+    editor.update_sdp.setChecked(False)
+    editor.ssrc.setText("5")
+    editor.apply_btn.click()
+    assert len(window._undo) == 1
+
+
+def test_the_question_about_the_sdp(window, monkeypatch):
+    editor = _streams(window).editor
+    for text, answer in (("Update SDP too", True), ("Leave SDP as it is", False), (None, None)):
+        def press(box, text=text):
+            for button in box.buttons():
+                if button.text() == text or (
+                    text is None and box.standardButton(button) == QMessageBox.StandardButton.Cancel
+                ):
+                    button.click()
+        monkeypatch.setattr(QMessageBox, "exec", press)
+        assert editor._ask_about_sdp(2) is answer

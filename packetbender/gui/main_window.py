@@ -39,6 +39,7 @@ from packetbender.core.calls import analyse
 from packetbender.core.edits import apply_changes, diff_records, would_change
 from packetbender.core.packet_filter import CaptureIndex, quote, sip_header_names
 from packetbender.core.pcap_model import PcapModel, uncollected
+from packetbender.core.sdp_sync import apply_sdp, plan_sdp
 from packetbender.core.tcp_stream import message_positions, settle
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import (
@@ -919,7 +920,7 @@ class MainWindow(QMainWindow):
         ]
         self._show_in_list(each[0] if len(each) == 1 else " or ".join(f"({e})" for e in each))
 
-    def _edit_stream(self, stream, edit) -> None:
+    def _edit_stream(self, stream, edit, update_sdp: bool) -> None:
         before = self.model.records
         if not self._settle():
             return
@@ -931,9 +932,14 @@ class MainWindow(QMainWindow):
             if stream is None:
                 self.status.showMessage("That edit split the stream. Check it and try again.")
                 return
+        call = self._analysis.call_of(stream)
         try:
             with self._progress("Editing the stream", "Edited {:,} packets…") as progress:
                 records, changed = rtp_tools.apply(self.model.records, stream, edit, progress)
+                if update_sdp:
+                    bodies = plan_sdp(records, call, stream, edit)
+                    records = apply_sdp(records, bodies)
+                    changed += len(bodies)
         except _Cancelled:
             self.status.showMessage("Cancelled. No packets were changed.")
             return

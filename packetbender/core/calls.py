@@ -170,6 +170,10 @@ class Analysis:
     calls: list[Call]
     streams: list[RtpStream]
 
+    def call_of(self, stream: RtpStream) -> Call | None:
+        """The call whose SDP announced a stream."""
+        return next((c for c in self.calls if any(s is stream for s in c.streams)), None)
+
     def around(self, position: int) -> tuple[str, list[int]]:
         """("call" or "stream", its packets) for the packet's conversation."""
         return self._conversations.get(position, ("", []))
