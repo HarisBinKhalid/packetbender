@@ -11,9 +11,9 @@ files, aimed at SIP/RTP telecom debugging but general enough to edit any
 packet's L2-L4 fields. Think "Wireshark, but you can actually edit and save."
 
 The user is testing this against **real production SIP/RTP call captures**
-(one specific file referenced throughout development:
-`~/Work/Pcaps/AMR_320/AMR/2022-05-23_11-23-21__971547939795_0564140364__ID218241490.pcap`,
-2333 packets, AMR voice call signaling). When adding features or fixing bugs,
+(mainly one 2333-packet AMR voice call, kept outside the repo; ask the user for
+its location, and never commit captures or their filenames, which can contain
+phone numbers). When adding features or fixing bugs,
 prefer verifying against a real capture like this over synthetic test
 packets alone — several real bugs (see "Bugs found and fixed" below) only
 showed up against real captured data, not hand-built Scapy packets.
