@@ -11,37 +11,53 @@ files, aimed at SIP/RTP telecom debugging but general enough to edit any
 packet's L2-L4 fields. Think "Wireshark, but you can actually edit and save."
 
 The user is testing this against **real production SIP/RTP call captures**
-(one specific file referenced throughout development:
-`~/Work/Pcaps/AMR_320/2022-05-23_11-23-21__971547939795_0564140364__ID218241490.pcap`,
-2333 packets, AMR voice call signaling). When adding features or fixing bugs,
+(mainly one 2333-packet AMR voice call, kept outside the repo; ask the user for
+its location, and never commit captures or their filenames, which can contain
+phone numbers). When adding features or fixing bugs,
 prefer verifying against a real capture like this over synthetic test
 packets alone — several real bugs (see "Bugs found and fixed" below) only
 showed up against real captured data, not hand-built Scapy packets.
 
 ## Current state
 
-Fully working, 71 passing tests, 15 commits, actively iterating based on
+Version 0.5.0, actively iterating based on
 direct user testing/feedback (not a spec handed down up front — the whole
-history is "try it, report what's broken or missing, fix it"). Not yet
-pushed to a GitHub remote (see "Immediate next step" below).
+history is "try it, report what's broken or missing, fix it"). Published
+on GitHub (see "Repository and CI" below).
 
 Read `CHANGELOG.md` top to bottom for the full feature/fix history — it's
 kept genuinely up to date, not an afterthought. `README.md` covers user-facing
 usage. This file covers what those two don't: internal design reasoning,
 traps for the next editor, and workflow/process notes.
 
-## Directory name situation (read this before doing anything filesystem-related)
+## Linux and Windows are both supported
 
-The repo currently lives at `/home/haris/development/PacketChanger` even
-though the project itself is named **PacketBender** everywhere else (package
-name, window title, pyproject.toml, README). The user asked for the folder
-to be renamed to match, it *was* renamed successfully mid-session, and then
-at some point silently reverted back to `PacketChanger` on disk (most likely
-the IDE's workspace binding restored its original root path — this wasn't a
-git operation, git history is untouched). If asked to rename it again, do it,
-verify with `ls`, but don't be surprised if it doesn't stick across
-IDE/session boundaries — that's environment behavior outside this repo's
-control, not a bug to chase.
+**Every change must work on both.** This is a standing requirement from the
+user, not a nice-to-have. The app is one codebase with no per-OS branches;
+keep it that way where possible. When making a change:
+
+- **Paths**: use `os.path`, never hard-coded separators or locations. Qt
+  returns forward slashes on Windows, so normalize what file dialogs and
+  drops give you. Windows file names ignore case.
+- **Files**: close them promptly. Windows can't overwrite or delete an open
+  file. Pass `encoding="utf-8"` for text, as the Windows default differs.
+- **Time**: `datetime.fromtimestamp()` raises on Windows for timestamps
+  around or before 1970. Use `_format_time()` in `packet_table.py`.
+- **Shortcuts and fonts**: `QKeySequence.StandardKey` and system fonts differ
+  by OS. Set both explicitly where it matters (see redo, `mono_font()`).
+- **Scapy**: don't rely on names from `/etc/services` or on a capture driver
+  (Npcap) being installed.
+- **Build scripts**: change `build.sh` and `build.ps1` together. They share
+  `packetbender.spec`. `build.ps1` must keep CRLF line endings.
+- **Icon**: `assets/packetbender.ico` is generated from the logo in `theme.py`.
+  Run `python tools/make_icon.py` after changing the logo. The Windows
+  executable embeds it. Linux executables can't, so `linux_desktop.py` installs
+  a launcher entry and icon; its file name must match the app ID passed to
+  `setDesktopFileName()`, or Wayland docks show a generic icon.
+- **Docs**: give commands for both when they differ.
+- **Verify**: CI runs the tests and builds and launches the executable on
+  both. A change isn't done until both pass. If you only tested one OS
+  locally, say so.
 
 ## Architecture
 
@@ -53,11 +69,16 @@ packetbender/
     rtp_message.py         # Minimal RTP fixed-header dissector (scapy has NO built-in RTP layer)
     xml_message.py         # XML detect/validate/pretty-print (xml.dom.minidom)
     layer_fields.py         # Generic L2-L4 field introspection for ANY scapy packet
-    bulk_edit.py             # Apply one field change across every matching packet at once
+    edits.py                 # Diff an edited packet, replay the changes on others
+    packet_filter.py          # Filter language (parse, FilterError, suggest)
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
   gui/
-    main_window.py            # Single QMainWindow: packet list + tabbed editor panel
-    bulk_edit_dialog.py        # Bulk Edit modal dialog
+    main_window.py            # Files, undo history, filtering, applying edits
+    packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
+    packet_editor.py            # Editor panel; loads and writes back one record
+    filter_bar.py                # Filter bar: suggestions, mistake highlighting
+    apply_bar.py                 # Pending changes, scope and match options, Apply
+    theme.py, widgets.py          # Stylesheet/icons; shared widgets
   app.py                       # QApplication entry point
 tests/                          # Mirrors core/ + a few GUI-level test files
 main.py                          # `python main.py` launcher (no install needed)
@@ -85,22 +106,36 @@ force Scapy to recompute them, then calls `finalize_packet()` to clear
 Scapy's dissection cache. **Every mutation path (single-packet edit, bulk
 edit) must go through this** — don't hand-roll a parallel path.
 
+Payloads are only re-serialized when the parsed view differs from
+`_synced_payload`, and `PcapModel.save()` skips records whose
+`is_modified()` is false, so unedited data stays byte-identical. In the GUI,
+payload editors are likewise only written back when `_is_edited()`: Qt text
+widgets can't hold CRLF or every byte value. `tests/test_lossless_editing.py`
+covers this.
+
 ### GUI structure
 
-One `QMainWindow`. Left: packet list (`QTableWidget`, sortable/filterable,
-columns toggle via header right-click). Right: tabbed editor panel, closed by
-default, opens via double-click on a row or reopens via double-click after
-being closed with the "✕" button. Tabs shown depend on what the selected
-packet is: Layers (always) + one of SIP/RTP/SDP/XML/Raw Payload depending on
-detection. The SIP tab nests SDP Fields / XML sub-tabs inside its Body
-section when `Content-Type` calls for it.
+**Records are never edited in place by the GUI.** Every change builds a new
+`model.records` list with changed copies swapped in, and `_commit()` puts the
+old list on the undo stack. "Unsaved" means `model.records` isn't the list
+that was last saved. Don't mutate a record that's in the list: it breaks undo.
 
-**Selection is not row-index based.** Once sorting/filtering exist, "visual
-row N" and "`model.records[N]`" are different things. Every row's column-0
-item carries the record's real index in `Qt.ItemDataRole.UserRole`
-(`_record_index_at_row` / `_visual_row_for_index` in `main_window.py`). If
-you add new code that touches `self.current_index` or reselects a row after
-mutating data, use those helpers — don't assume row position.
+**Applying to many packets**: `PacketEditor.write_to()` writes the editor into
+a copy of the current record, `diff_records()` compares the two, and
+`apply_changes()` replays the result on each record in scope. There is no
+separate bulk-edit path. A new kind of editable value needs a `Change`
+subclass in `edits.py`. All changes are planned before any is carried out, so
+swaps (A -> B with B -> A) work.
+
+**A packet is identified by its position in `model.records`**, never by table
+row. Convert with `PacketTable.position_at_row()` / `row_of()`.
+
+Selecting another packet applies a pending edit to its own packet only,
+whatever scope is chosen; an invalid edit blocks the switch. Filters aren't
+re-evaluated after an edit, so edited packets don't vanish from the list.
+
+`PacketRecord.encode()` remembers the built bytes because Scapy is slow
+(about 1 ms per packet). `apply_edits()` clears it.
 
 ## Bugs found and fixed (read before touching related code)
 
@@ -131,11 +166,10 @@ underlying traps are non-obvious and easy to reintroduce.
    as real header bytes — desyncing the header from its own length/IHL
    field and shifting everything after it. Symptom: editing just an IP
    address corrupted the packet, Wireshark reported a length error on
-   reopen. Fixed in `_apply_layers_tab` (`main_window.py`): only touch a
+   reopen. Fixed in `PacketEditor._write_layers`: only touch a
    field if its displayed text actually changed from what was loaded.
-   **Any new bulk/generic field-editing code must preserve this "only touch
-   what changed" discipline**, or must restrict itself to known-scalar
-   fields the way `bulk_edit.py`'s `SAFE_BULK_FIELDS` does.
+   **Any new field-editing code must preserve this "only touch what
+   changed" discipline.** Lists and other non-text values are read-only.
 
 5. **PyInstaller + Scapy**: Scapy loads its protocol layer modules dynamically
    at runtime, not via top-level imports PyInstaller's static analysis can
@@ -143,17 +177,14 @@ underlying traps are non-obvious and easy to reintroduce.
    packaged binary launches fine but silently fails to dissect almost
    everything. Already handled — just don't remove it.
 
-6. **Qt reentrancy in `BulkEditDialog`**: repopulating a `QComboBox` (`clear()`
-   + `addItems()`) fires `currentTextChanged` synchronously and reentrantly,
-   which crashed the whole process (native abort, not a catchable Python
-   exception) when that signal was wired to the live-preview updater. Fixed
-   by blocking signals during repopulation and updating the preview once,
-   explicitly, afterward. **Watch for this pattern anywhere a combo box
-   repopulate is wired to another live-updating signal.**
+6. **Qt reentrancy**: repopulating a widget fires its change signals
+   synchronously, which once crashed the process natively. The editor and
+   packet table use `_loading` / `_quiet` flags to ignore signals they cause
+   themselves.
 
 7. **Qt header default sort order is `Descending`**, not `Ascending`, before
    any column is clicked — an undocumented Qt quirk, confirmed by testing.
-   `main_window.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
+   `packet_table.py` explicitly sets `header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)`
    on startup to override it.
 
 ## Design decisions worth knowing (so you don't relitigate them)
@@ -162,20 +193,21 @@ underlying traps are non-obvious and easy to reintroduce.
   Scapy has no RTP layer at all, and RTP has no fixed signature to detect it
   by. False positives on arbitrary binary UDP payloads are possible and
   accepted as a tradeoff — documented in the RTP tab's own label text.
-- **Bulk edit only touches "safe" scalar fields** (`SAFE_BULK_FIELDS` in
-  `bulk_edit.py`) — addresses/ports/TTL, deliberately excluding
-  non-scalar fields like `IP.options`/flags for the same reason as bug #4
-  above. Don't widen this list without re-checking the round-trip safety of
-  whatever field you're adding.
 - **Filter bar only applies on Enter**, not on every keystroke — this was a
   direct user request (avoid re-scanning the list mid-word). Don't wire it
   back to `textChanged`.
-- **The Bulk Edit dialog has a live match-count preview** ("This will change
-  N packets") that recomputes on every relevant field change. This exists
-  specifically because the user reported "bulk edit only changed 1 packet"
-  and it couldn't be reproduced via the actual code path — the preview was
-  added so future instances of that class of confusion are visible
-  immediately rather than requiring a bug report to diagnose.
+- **The filter bar takes expressions or plain text.** `_is_expression()` in
+  `packet_filter.py` decides which was meant. Text copied from packets
+  (`a=sendrecv`, `<sip:x@example.com>;tag=1`) must keep working as text, while
+  a mistyped expression must raise `FilterError`. A filter matching no packets is
+  never applied (user request); `explain_no_match()` says why and suggests a fix.
+  To add a field, add it to `FIELDS`; checking and suggestions follow.
+- **Editable values must look editable** (direct user request): `ValueDelegate`
+  draws them as boxes, and anything read-only without a box and with a lock.
+- **Applying happens in the packet editor, not a popup** (direct user
+  request). The Apply button always shows how many packets will change.
+- **Addresses are validated before Scapy sees them.** Scapy treats an invalid
+  one as a hostname and blocks on a DNS lookup.
 - **CHANGELOG versioning became loose partway through**: early commits bump
   `__version__`/`pyproject.toml` per feature (0.1.0 → 0.4.0), but several
   recent fix/feature commits were folded into an ongoing "Unreleased"
@@ -187,14 +219,13 @@ underlying traps are non-obvious and easy to reintroduce.
 
 - `tests/` mirrors `core/` module-for-module, headless (no Qt event loop
   needed) — these are fast and should cover all business logic.
-- GUI tests (`test_gui_*.py`) construct a real `QApplication`/`MainWindow`
-  and exercise widget state directly (not through `dialog.exec()`, which
-  blocks — for dialogs, either call the underlying core function directly
-  after reading dialog widget state, or monkeypatch `.exec()` to auto-accept
-  with preset field values, per the pattern in `test_gui_bulk_edit.py`).
+- GUI tests construct a real `MainWindow` and drive its widgets directly.
+  `conftest.py` isolates settings, fails on unexpected dialogs, and deletes
+  windows after each test (leftovers make every later test slower).
 - A `$DISPLAY` is available in this environment so real `QApplication`
   instances work in tests without needing `QT_QPA_PLATFORM=offscreen`.
-- Run everything: `.venv/bin/python -m pytest -q` (venv already has
+- Run everything: `.venv/bin/python -m pytest -q`, or on Windows
+  `.venv\Scripts\python -m pytest -q` (venv already has
   scapy/PyQt6/pytest installed — don't recreate it unless it's missing).
 - **When fixing a reported bug, reproduce it first against the real
   capture file** (or a synthetic packet crafted to match the exact failure
@@ -202,30 +233,26 @@ underlying traps are non-obvious and easy to reintroduce.
   the fix and passes with it — every bug fix in this project's history
   followed that pattern (see commit messages for `git log`).
 
-## Immediate next step (in progress, interrupted)
+## Repository and CI
 
-The user asked how to publish this to their GitHub. `gh` CLI is installed
-and authenticated as **HarisBinKhalid** (repo/workflow scopes available). No
-git remote is configured yet (`git remote -v` is empty) — this repo has
-never been pushed anywhere. I asked the user to confirm repo name
-(`packetbender` recommended, matching the actual project name — NOT
-`PacketChanger`, the current stale folder name) and visibility
-(public/private) via `AskUserQuestion`, but the tool call errored out
-(`AbortError: Tool permission stream closed`) before an answer came back,
-and the conversation moved on to the folder-rename request instead. **This
-question was never actually answered by the user** — re-ask it, then run
-something like:
+The project is published at https://github.com/HarisBinKhalid/packetbender
+(remote `origin`, default branch `master`).
 
-```bash
-gh repo create <name> --public   # or --private
-git remote add origin git@github.com:HarisBinKhalid/<name>.git   # or https, matching `gh` config (currently https)
-git push -u origin master
-```
+`.github/workflows/tests.yml` runs on every push and pull request to
+`master`:
+- the test suite on Linux and Windows, each with Python 3.10, 3.11 and
+  3.12, with `QT_QPA_PLATFORM=offscreen`
+- a smoke test on both that builds the standalone executable (`build.sh` /
+  `build.ps1`) and checks that it launches
 
-(`gh repo create` can also do the push directly with `--source=. --push` —
-check current `gh` flags since these evolve.) Confirm before pushing, per
-standing instructions about actions visible to others / affecting shared
-state.
+`master` is protected: changes go through a pull request, and the checks
+`test (3.10)`, `test (3.11)`, `test (3.12)` and `build-smoke-test` must pass.
+Keep those job names. The Windows jobs run too but aren't required by the rule,
+so check them yourself before merging.
+
+CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
+there, so `import packetbender` only resolves when the repo root is on
+`sys.path`.
 
 ## Standing user preferences observed this session
 
@@ -234,8 +261,8 @@ state.
   implementation + verification, not a design proposal to review first.
 - Wants bugs *reproduced against real data* before being called fixed, not
   just "should work" reasoning from reading the code.
+- Every change must support both Linux and Windows (see the section above).
 - Comfortable with git commits happening per logical change without asking
   each time (this session made ~15 commits, one per feature/fix, all with
-  descriptive bodies) — but has NOT been asked about / hasn't approved a
-  `git push` yet. Don't push without confirming remote target + visibility
-  first (see above).
+  descriptive bodies) — but has not given standing approval for
+  `git push`. Ask before pushing.

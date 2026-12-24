@@ -40,6 +40,73 @@ class PacketRecord:
     # the generic field editor - these are left alone on save instead of
     # being recomputed.
     manual_fields: set = field(default_factory=set)
+    # The parsed payload as last read from / written to `packet`. Parsing
+    # normalizes formatting, so the payload is only re-serialized when
+    # this shows it was really edited.
+    _synced_payload: object = field(init=False, repr=False, default=None)
+
+    # Captured bytes, kept here because Packet.copy() drops `original`.
+    _captured: bytes = field(init=False, repr=False, default=b"")
+
+    # Result of encode(), until the next apply_edits().
+    _encoded: bytes | None = field(init=False, repr=False, default=None)
+
+    def __post_init__(self) -> None:
+        self._captured = self.packet.original
+        self._synced_payload = self._payload_state()
+
+    @classmethod
+    def from_packet(cls, index: int, pkt) -> "PacketRecord":
+        """Wrap a packet, detecting what its payload carries."""
+        record = cls(index=index, packet=pkt)
+        if pkt.haslayer(Raw):
+            payload = bytes(pkt[Raw].load)
+            if looks_like_sip(payload):
+                record.sip = SipMessage.parse(payload)
+            elif pkt.haslayer("UDP") and looks_like_rtp(payload):
+                parsed = parse_rtp(payload)
+                if parsed is not None:
+                    record.rtp, record.rtp_media = parsed
+            elif looks_like_sdp(payload):
+                record.sdp = SdpMessage.parse(payload)
+            elif looks_like_xml(payload):
+                record.xml = payload.decode("utf-8", errors="replace")
+        record._synced_payload = record._payload_state()
+        return record
+
+    def reverted(self) -> "PacketRecord":
+        """A fresh copy of this packet as it was captured."""
+        pkt = type(self.packet)(self._captured)
+        for name in ("time", "wirelen", "sniffed_on", "direction", "comment"):
+            value = getattr(self.packet, name, None)
+            if value is not None:
+                setattr(pkt, name, value)
+        return PacketRecord.from_packet(self.index, pkt)
+
+    def _payload_state(self):
+        if self.sip is not None:
+            headers = tuple((h.name, h.value) for h in self.sip.headers)
+            return self.sip.start_line, headers, self.sip.body
+        if self.rtp is not None:
+            return serialize_rtp(self.rtp, self.rtp_media)
+        if self.sdp is not None:
+            return self.sdp.serialize()
+        return self.xml
+
+    def encode(self) -> bytes:
+        """The packet's bytes. Building a packet is slow, so the result is
+        remembered; call this only once editing is done. Raises whatever
+        Scapy raises if a field holds an invalid value."""
+        if self._encoded is None:
+            self._encoded = bytes(self.packet)
+        return self._encoded
+
+    def is_modified(self) -> bool:
+        """Whether this packet differs from what was captured."""
+        return (
+            self._payload_state() != self._synced_payload
+            or (self._encoded or bytes(self.packet)) != self._captured
+        )
 
     @property
     def has_sip(self) -> bool:
@@ -61,7 +128,7 @@ class PacketRecord:
         pkt = self.packet
         src = dst = proto = info = ""
         src_port = dst_port = ttl = None
-        length = len(pkt)
+        length = len(pkt) if self._encoded is None else len(self._encoded)
         timestamp = float(getattr(pkt, "time", 0.0))
 
         if pkt.haslayer("IP"):
@@ -86,10 +153,16 @@ class PacketRecord:
             proto = "SDP"
         elif self.has_xml:
             proto = "XML"
+        elif pkt.haslayer("DNS"):
+            proto = "DNS"
         elif pkt.haslayer("UDP"):
             proto = "UDP"
         elif pkt.haslayer("TCP"):
             proto = "TCP"
+        elif pkt.haslayer("ICMP"):
+            proto = "ICMP"
+        elif pkt.haslayer("ARP"):
+            proto = "ARP"
         else:
             proto = pkt.__class__.__name__
 
@@ -110,6 +183,12 @@ class PacketRecord:
         elif self.xml is not None:
             stripped = self.xml.lstrip()
             info = stripped[:80].split("\n", 1)[0]
+        elif proto == "TCP":
+            info = f"{src_port} → {dst_port} [{pkt['TCP'].flags}] {len(pkt['TCP'].payload)} bytes"
+        elif proto == "UDP":
+            info = f"{src_port} → {dst_port} {len(pkt['UDP'].payload)} bytes"
+        else:
+            info = pkt.lastlayer().summary() if type(pkt) is not Raw else ""
 
         return {
             "index": self.index,
@@ -148,11 +227,13 @@ class PacketRecord:
         return " ".join(parts).lower()
 
     def apply_edits(self) -> None:
-        """Write payload-level edits (SIP/RTP) back into the packet, then
-        recompute length/checksum fields that weren't manually pinned."""
-        pkt = self.packet
-
-        if self.sip is not None:
+        """Write payload-level edits (SIP/RTP/SDP/XML), if any, back into
+        the packet, then recompute length/checksum fields that weren't
+        manually pinned."""
+        self._encoded = None
+        if self._payload_state() == self._synced_payload:
+            pass
+        elif self.sip is not None:
             new_payload = self.sip.serialize(fix_content_length=True)
             self._set_raw_payload(new_payload)
         elif self.rtp is not None:
@@ -162,6 +243,8 @@ class PacketRecord:
             self._set_raw_payload(self.sdp.serialize())
         elif self.xml is not None:
             self._set_raw_payload(self.xml.encode("utf-8"))
+        # Read after serializing, which may itself update Content-Length.
+        self._synced_payload = self._payload_state()
 
         pkt = self.packet
         for layer_name, fields in COMPUTED_FIELDS.items():
@@ -211,7 +294,10 @@ class PcapModel:
         # isn't a silent failure.
         self.unrecognized_linktype_warning: str | None = None
 
-    def load(self, path: str) -> None:
+    def load(self, path: str, progress=None) -> None:
+        """Read a capture, replacing the current one only if it all loads.
+        ``progress(count)`` is called now and then, and may raise to
+        cancel."""
         records: list[PacketRecord] = []
         unrecognized_count = 0
 
@@ -230,29 +316,9 @@ class PcapModel:
                     else:
                         unrecognized_count += 1
 
-                sip = None
-                rtp = None
-                rtp_media = b""
-                sdp = None
-                xml = None
-
-                if pkt.haslayer(Raw):
-                    payload = bytes(pkt[Raw].load)
-                    if looks_like_sip(payload):
-                        sip = SipMessage.parse(payload)
-                    elif pkt.haslayer("UDP") and looks_like_rtp(payload):
-                        parsed = parse_rtp(payload)
-                        if parsed is not None:
-                            rtp, rtp_media = parsed
-                    elif looks_like_sdp(payload):
-                        sdp = SdpMessage.parse(payload)
-                    elif looks_like_xml(payload):
-                        xml = payload.decode("utf-8", errors="replace")
-
-                records.append(PacketRecord(
-                    index=i, packet=pkt, sip=sip, rtp=rtp, rtp_media=rtp_media,
-                    sdp=sdp, xml=xml,
-                ))
+                records.append(PacketRecord.from_packet(i, pkt))
+                if progress is not None and i % 250 == 249:
+                    progress(i + 1)
 
         self.records = records
         self.path = path
@@ -272,10 +338,14 @@ class PcapModel:
         else:
             self.unrecognized_linktype_warning = None
 
-    def save(self, path: str) -> None:
-        for record in self.records:
-            record.apply_edits()
+    def save(self, path: str, records: list[PacketRecord] | None = None) -> None:
+        """Write the capture, or just the given ``records``, to a file."""
+        if records is None:
+            records = self.records
+        # Packets nobody edited are written back byte-for-byte, including
+        # any wrong checksums or odd formatting they were captured with.
+        for record in records:
+            if record.is_modified():
+                record.apply_edits()
 
-        packets = [r.packet for r in self.records]
-        wrpcap(path, packets)
-        self.path = path
+        wrpcap(path, [r.packet for r in records])

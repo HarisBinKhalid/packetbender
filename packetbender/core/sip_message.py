@@ -7,9 +7,13 @@ multiple ``Via`` lines) are preserved on round-trip.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 _LINE_SEP = b"\r\n"
+_BLANK_LINE = re.compile(rb"\r?\n\r?\n")
+# Long form and RFC 3261 compact form of the same header.
+CONTENT_LENGTH_NAMES = ("content-length", "l")
 _KNOWN_METHODS = (
     b"INVITE", b"ACK", b"BYE", b"CANCEL", b"OPTIONS", b"REGISTER",
     b"PRACK", b"SUBSCRIBE", b"NOTIFY", b"PUBLISH", b"INFO", b"REFER",
@@ -34,13 +38,15 @@ class SipMessage:
         if not looks_like_sip(payload):
             return None
 
-        normalized = payload.replace(b"\r\n", b"\n")
-        if b"\n\n" in normalized:
-            head, _, body = normalized.partition(b"\n\n")
+        # Only the head is newline-normalized. The body is opaque bytes
+        # (and Content-Length counts them), so it must be kept verbatim.
+        separator = _BLANK_LINE.search(payload)
+        if separator:
+            head, body = payload[:separator.start()], payload[separator.end():]
         else:
-            head, body = normalized, b""
+            head, body = payload, b""
 
-        lines = head.split(b"\n")
+        lines = head.replace(b"\r\n", b"\n").split(b"\n")
         start_line = lines[0].decode("utf-8", errors="replace")
 
         headers: list[SipHeader] = []
@@ -72,6 +78,15 @@ class SipMessage:
                 return
         self.headers.append(SipHeader(name=name, value=value))
 
+    def _set_content_length(self, length: int) -> None:
+        """Update the existing length header(s), in long or compact form,
+        and only add one if the message has neither."""
+        existing = [h for h in self.headers if h.name.lower() in CONTENT_LENGTH_NAMES]
+        for h in existing:
+            h.value = str(length)
+        if not existing:
+            self.headers.append(SipHeader(name="Content-Length", value=str(length)))
+
     def is_response(self) -> bool:
         return self.start_line.startswith("SIP/2.0")
 
@@ -97,7 +112,7 @@ class SipMessage:
 
     def serialize(self, fix_content_length: bool = True) -> bytes:
         if fix_content_length:
-            self.set("Content-Length", str(len(self.body)))
+            self._set_content_length(len(self.body))
 
         lines = [self.start_line.encode("utf-8")]
         for h in self.headers:

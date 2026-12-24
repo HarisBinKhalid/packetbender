@@ -9,12 +9,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Windows support**: `build.ps1`, a PowerShell counterpart to `build.sh`, builds a standalone `dist\packetbender.exe` via the same `packetbender.spec` PyInstaller spec used on Linux/macOS. No application code changes were needed — `packetbender/core` and `packetbender/gui` were already pure Python with no OS-specific paths; verified by running the full test suite (71 passed), the PyInstaller build, and the resulting executable on Windows 11. README now documents Windows-specific install/build steps (`.venv\Scripts\Activate.ps1`, `.\build.ps1`) alongside the existing Linux/macOS ones.
+- **Apply an edit to many packets from the packet editor.** Change any value, then choose this packet, the selected, the filtered or all packets. A live count shows how many will change. Edits can match the same value, matching text inside a value, or overwrite anything, and addresses and ports can be changed in both directions of a conversation at once. Works for layer fields, SIP start lines and headers, SDP/body lines, RTP fields and payloads.
+- **Filters**, in the style of Wireshark's: `ip.src == 10.0.0.1 and not rtp`, `sip.method == INVITE`, `sip.from contains alice`. Every SIP header in the capture can be used. Searching for plain text still works.
+- The filter bar suggests fields, comparisons and values from the capture as you type. It turns green for a filter that shows something, and red with an explanation, often with a one-click fix, for one that is wrong or matches nothing. Those are never applied, so the list keeps showing the last good filter.
+- Undo and redo for every change.
+- Duplicate, delete and revert-to-captured, from the packet list's right-click menu.
+- "Show only this call" and "Show only packets with this address/port".
+- Protocol filters with counts, and a filter for edited packets.
+- Light and dark themes, following the system setting until you choose one.
+- Start screen with recent files, drag and drop, and opening a file from the command line.
+- Save to the same file again with Ctrl+S, and save only the filtered packets.
+- A prompt before closing or opening another file with unsaved changes.
+- Progress with a cancel button when opening or editing large captures.
+- New logo: a packet bending sideways. The Windows executable has it as its icon.
+- On Linux, the packaged app adds itself to the applications menu, which also gives it its icon in the dock and file manager. `packetbender --uninstall` removes the entry.
+- CI runs the tests and builds the executable on Windows as well as Linux.
+
+### Changed
+- Values you can edit look like input boxes and open with a single click. Edits are checked as you type; Esc cancels. Values you can't edit are plain and marked with a lock, including `Content-Length`, which is always updated for you.
+- Redesigned interface. Edited packets, and values not applied yet, are highlighted.
+- Packets are numbered from 1 and timed from the start of the capture, as in Wireshark. Hover over a time for the full date.
+- Values are validated as you type, with the reason shown next to the Apply button. Selecting another packet with an invalid edit keeps you on that packet instead of discarding the edit.
+- List-type fields such as IP options are read-only, since editing them as text corrupted packets.
+- ICMP checksums are recalculated like the others.
+- Saving now writes packets you didn't edit back byte-for-byte. Previously every packet had its lengths and checksums recalculated on save, edited or not.
 
 ### Fixed
 - Both build scripts checked only "does `.venv` exist," not "is it a venv for *this* OS" — a `.venv` carried over from a checkout on the other platform (e.g. Linux's `bin/` copied onto a Windows machine, which has `Scripts/` instead) would pass that check and then fail on the first `pip`/`pyinstaller` call. Both scripts now check for the platform-specific interpreter path (`.venv/bin/python` / `.venv\Scripts\python.exe`) and recreate the venv if it's missing.
+- Layers tab edits were silently discarded when selecting another packet, saving, or opening Bulk Edit without pressing Apply first.
+- Saving converted CRLF line endings in SIP bodies to LF, even in packets nobody edited. Applying an edit also altered line endings and some binary bytes in payloads that weren't themselves edited.
+- SIP messages using the compact `l` header gained a second, conflicting `Content-Length` header; the existing header is now updated instead.
+- Changing a Layers tab field back to its earlier value after applying was ignored.
+- After switching packets with unapplied edits, the list highlighted the previous packet instead of the one being edited.
+- Applying the editor after a Bulk Edit could undo the bulk change on the open packet.
+- An invalid value (e.g. an incomplete IP address) raised an uncaught error on Apply, after a DNS lookup for it.
+- Edits made in the SIP body text were lost if the SDP tab was open when applying, and the other way round.
+- Build scripts failed after the project folder was renamed or moved.
+
+### Removed
+- The separate Bulk Edit dialog, replaced by applying from the packet editor.
 
 ### Planned
-- CI build matrix (Linux + Windows).
 - Syntax highlighting for the raw SIP body/header editor.
 - Dissection of RTP CSRC lists and header extensions (currently passed through as opaque payload).
 

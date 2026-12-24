@@ -6,6 +6,8 @@
 #
 # The build itself still needs Python + a venv (one-time setup for
 # whoever is building it); this script creates one if missing.
+# Tools run as `python -m ...` because the scripts in .venv\Scripts stop
+# working if this folder is renamed.
 # Windows counterpart to build.sh - keep both in sync when changing.
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +27,8 @@ if (-not (Test-Path $venvPython)) {
 & $venvPython -m pip install -q -r requirements.txt
 & $venvPython -m pip install -q pyinstaller
 
-& ".venv\Scripts\pyinstaller.exe" packetbender.spec --noconfirm
+& $venvPython -m PyInstaller packetbender.spec --noconfirm
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 Write-Output ""
 Write-Output "Build complete: dist\packetbender.exe"
