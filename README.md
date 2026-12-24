@@ -201,6 +201,7 @@ tests/                        # Unit tests for the core (non-GUI) logic
 main.py                       # Convenience launcher (python main.py)
 build.sh                      # Builds a standalone executable on Linux/macOS (see below)
 build.ps1                     # Builds a standalone executable on Windows (see below)
+assets/packetbender.ico       # Windows executable icon, made by tools/make_icon.py
 packetbender.spec             # PyInstaller build spec shared by build.sh and build.ps1
 ```
 

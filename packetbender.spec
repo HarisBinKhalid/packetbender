@@ -46,4 +46,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    # Used on Windows; Linux executables can't carry an icon. Made from the
+    # in-app logo by tools/make_icon.py.
+    icon='assets/packetbender.ico',
 )

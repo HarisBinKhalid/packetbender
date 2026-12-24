@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Save to the same file again with Ctrl+S, and save only the filtered packets.
 - A prompt before closing or opening another file with unsaved changes.
 - Progress with a cancel button when opening or editing large captures.
+- The Windows executable has the app's logo as its icon.
 - CI runs the tests and builds the executable on Windows as well as Linux.
 
 ### Changed

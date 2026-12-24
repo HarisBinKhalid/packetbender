@@ -1,8 +1,10 @@
 """Behaviour that differs between Linux and Windows."""
 
 import os
+import struct
+from pathlib import Path
 
-from PyQt6.QtGui import QKeySequence
+from PyQt6.QtGui import QImage, QKeySequence
 
 from packetbender.gui import packet_table
 from packetbender.gui.main_window import MainWindow
@@ -30,3 +32,19 @@ def test_recent_files_treat_windows_paths_differing_in_case_as_one(app, monkeypa
     window._remember_recent(str(tmp_path / "Call.pcap"))
     window._remember_recent(str(tmp_path / "call.PCAP"))
     assert window._recent() == [str(tmp_path / "call.PCAP")]
+
+
+def test_windows_icon_has_every_size(app):
+    root = Path(__file__).parent.parent
+    data = (root / "assets" / "packetbender.ico").read_bytes()
+    _reserved, kind, count = struct.unpack_from("<HHH", data)
+    assert kind == 1
+    sizes = []
+    for i in range(count):
+        entry = struct.unpack_from("<BBBBHHII", data, 6 + 16 * i)
+        length, offset = entry[6:]
+        image = QImage.fromData(data[offset:offset + length])
+        assert image.width() == image.height() == (entry[0] or 256)
+        sizes.append(image.width())
+    assert {16, 32, 48, 256} <= set(sizes)
+    assert "icon='assets/packetbender.ico'" in (root / "packetbender.spec").read_text("utf-8")

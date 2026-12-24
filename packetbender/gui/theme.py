@@ -303,14 +303,14 @@ _LOGO = (
 )
 
 
-def _render(svg: str, size: int) -> QPixmap:
-    # Rendered at 3x so it stays sharp on high-DPI screens.
-    pixmap = QPixmap(size * 3, size * 3)
+def _render(svg: str, size: int, scale: int = 3) -> QPixmap:
+    # Rendered at 3x by default so it stays sharp on high-DPI screens.
+    pixmap = QPixmap(size * scale, size * scale)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     QSvgRenderer(QByteArray(svg.encode())).render(painter, QRectF(pixmap.rect()))
     painter.end()
-    pixmap.setDevicePixelRatio(3)
+    pixmap.setDevicePixelRatio(scale)
     return pixmap
 
 
@@ -326,5 +326,6 @@ def icon(name: str, color: str | None = None) -> QIcon:
     return result
 
 
-def logo(size: int) -> QPixmap:
-    return _render(_LOGO, size)
+def logo(size: int, scale: int = 3) -> QPixmap:
+    """Also the executable's icon: see tools/make_icon.py."""
+    return _render(_LOGO, size, scale)

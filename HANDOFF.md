@@ -49,6 +49,9 @@ keep it that way where possible. When making a change:
   (Npcap) being installed.
 - **Build scripts**: change `build.sh` and `build.ps1` together. They share
   `packetbender.spec`. `build.ps1` must keep CRLF line endings.
+- **Icon**: `assets/packetbender.ico` is generated from the logo in `theme.py`.
+  Run `python tools/make_icon.py` after changing the logo. Only the Windows
+  executable embeds it, as Linux executables can't.
 - **Docs**: give commands for both when they differ.
 - **Verify**: CI runs the tests and builds and launches the executable on
   both. A change isn't done until both pass. If you only tested one OS
