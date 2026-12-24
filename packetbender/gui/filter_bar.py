@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontMetrics, QIcon
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -14,7 +14,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from packetbender.core.packet_filter import CaptureIndex, FilterError, parse, suggest
+from packetbender.core.packet_filter import (
+    CaptureIndex,
+    FilterError,
+    explain_no_match,
+    parse,
+    suggest,
+)
 from packetbender.gui import theme
 from packetbender.gui.widgets import label, set_state
 
@@ -165,14 +171,19 @@ class FilterEdit(QLineEdit):
 
 class FilterBar(QWidget):
     """The edit plus a line explaining a mistake. ``applied`` carries the
-    parsed filter (None for no filter); it's never emitted for an invalid
-    one, so the list keeps showing the last good filter."""
+    parsed filter (None for no filter). It's never emitted for one that is
+    wrong or matches nothing, so the list keeps showing the last good filter.
+
+    ``has_matches`` tells whether any packet passes a filter."""
+
+    MATCH_DELAY_MS = 200
 
     applied = pyqtSignal(object)
     cleared = pyqtSignal()
 
-    def __init__(self) -> None:
+    def __init__(self, has_matches) -> None:
         super().__init__()
+        self._has_matches = has_matches
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -203,6 +214,11 @@ class FilterBar(QWidget):
         layout.addWidget(self.problem)
 
         self._correction: str | None = None
+        # Looking through every packet waits for a pause in typing.
+        self._match_timer = QTimer(self)
+        self._match_timer.setSingleShot(True)
+        self._match_timer.setInterval(self.MATCH_DELAY_MS)
+        self._match_timer.timeout.connect(lambda: self._check(look=True))
         self.edit.textChanged.connect(lambda _text: self._check())
         self.edit.submitted.connect(self.submit)
         self.edit.cleared.connect(self.cleared)
@@ -219,13 +235,17 @@ class FilterBar(QWidget):
         self.edit.index = index
         self._check()
 
-    def _check(self, submitting: bool = False):
+    def _check(self, submitting: bool = False, look: bool = False):
         """Colour the bar for what's typed. Returns the filter, or False if
         it's invalid. An unfinished filter is only called a mistake once it's
-        submitted, not while it's still being typed."""
+        submitted, not while it's still being typed. ``look`` also checks
+        that it matches something."""
+        self._match_timer.stop()
         self.clear_action.setVisible(bool(self.edit.text()))
         try:
             found = parse(self.edit.text(), self.edit.index)
+            if found is not None and (look or submitting) and not self._has_matches(found):
+                raise explain_no_match(self.edit.text(), self.edit.index)
         except FilterError as error:
             if error.unfinished and not submitting:
                 self._show_problem("", None)
@@ -235,7 +255,12 @@ class FilterBar(QWidget):
                 self._set_look("invalid")
             return False
         self._show_problem("", None)
-        self._set_look("valid" if found is not None and found.is_expression else "")
+        if found is None or look or submitting:
+            self._set_look("" if found is None else "valid")
+        else:
+            # Correct so far; green once it's known to match something.
+            self._set_look("valid" if self.edit.property("valid") else "")
+            self._match_timer.start()
         return found
 
     def _set_look(self, look: str) -> None:

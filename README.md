@@ -113,8 +113,9 @@ packetbender
 ### Filters
 
 Type in the filter bar and press Enter. Suggestions appear as you type: use
-the arrow keys and Enter, or Tab for the first one. The bar turns red and
-says what's wrong if a filter has a mistake.
+the arrow keys and Enter, or Tab for the first one. The bar turns green
+when a filter will show something, and red with the reason when it's wrong or
+matches nothing. A red filter isn't applied.
 
 | Filter | Shows |
 | --- | --- |
@@ -157,6 +158,11 @@ or `dist\packetbender.exe` (Windows) — a single file bundling Python, PyQt6,
 and Scapy. Hand that file to a user and they just run it (double-click in a
 file manager/File Explorer, or run it from a terminal); no setup steps on
 their end.
+
+On Linux, the app adds itself to your applications menu when built or first
+run, which gives it its icon in the dock and file manager. If you move the
+file, run it once from the new place. `packetbender --uninstall` removes the
+entry.
 
 The build itself still needs Python (that's a one-time step for
 whoever *builds* the executable, not for whoever *runs* it). The result

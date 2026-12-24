@@ -293,13 +293,20 @@ _ICONS = {
     "filter": '<path d="M3 5h18l-7 8.5V20l-4-2v-4.5z"/>',
 }
 
-_LOGO = (
+# A packet (header, payload, trailer) bending sideways. Also the app's icon.
+LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
-    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0" stop-color="#5b8cff"/><stop offset="1" stop-color="#8b5cf6"/>'
-    '</linearGradient></defs><rect width="48" height="48" rx="12" fill="url(#g)"/>'
-    '<path d="M10 17h13c8 0 4 14 13 14h2M10 24h9M10 31h9" fill="none" stroke="#fff" '
-    'stroke-width="3.4" stroke-linecap="round"/></svg>'
+    '<defs><linearGradient id="back" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0" stop-color="#4f7dff"/><stop offset="1" stop-color="#7c3aed"/>'
+    '</linearGradient><linearGradient id="bend" gradientUnits="userSpaceOnUse" '
+    'x1="15" y1="0" x2="33" y2="0"><stop offset="0" stop-color="#fff"/>'
+    '<stop offset=".5" stop-color="#9fb0f0"/><stop offset="1" stop-color="#fff"/>'
+    '</linearGradient></defs><rect width="48" height="48" rx="11" fill="url(#back)"/>'
+    '<g fill="none" stroke-width="15">'
+    '<path stroke="url(#bend)" d="M4.5 15.5H15C29 15.5 19 32.5 33 32.5H43.5"/>'
+    '<path stroke="#ffb020" d="M4.5 15.5H12.5"/>'
+    '<path stroke="#7ee0c0" d="M36.5 32.5H43.5"/></g>'
+    '<path stroke="#4a5fe0" stroke-width="1.8" d="M12.5 8v15M36.5 25v15"/></svg>'
 )
 
 
@@ -328,4 +335,4 @@ def icon(name: str, color: str | None = None) -> QIcon:
 
 def logo(size: int, scale: int = 3) -> QPixmap:
     """Also the executable's icon: see tools/make_icon.py."""
-    return _render(_LOGO, size, scale)
+    return _render(LOGO_SVG, size, scale)

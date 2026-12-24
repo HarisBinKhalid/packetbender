@@ -86,14 +86,44 @@ def test_bar_shows_valid_unfinished_and_wrong(window):
     assert _looks(window) == ["unfinished"]
     assert not window.filter_bar.problem.isVisible()
     _type(window, ".1")
+    window.filter_bar._check(look=True)  # what happens after a pause
     assert _looks(window) == ["valid"]
     _type(window, "999")
     assert _looks(window) == ["invalid"]
     assert window.filter_bar.problem.isVisible()
     window.filter_edit.clear()
     assert _looks(window) == []
-    _type(window, "just text")
-    assert _looks(window) == []
+    _type(window, "invite")
+    window.filter_bar._check(look=True)
+    assert _looks(window) == ["valid"]
+
+
+def test_colour_updates_by_itself_after_a_pause(window):
+    _type(window, "nonsense")
+    QTest.qWait(window.filter_bar.MATCH_DELAY_MS + 150)
+    assert _looks(window) == ["invalid"]
+    assert "No packets contain" in window.filter_bar.message.text()
+
+
+@pytest.mark.parametrize("text, correction", [
+    ("udpp", "udp"), ("spi", "sip"), ("port 5060", "port == 5060"),
+    ("sip udp", "sip and udp"), ("ip 10.0", "ip.addr contains 10.0"), ("nonsense", None), ("ip.src == 9.9.9.9", None), ("tcp", None),
+])
+def test_filter_matching_nothing_is_never_applied(window, text, correction):
+    window._filter_by("sip")
+    window.filter_edit.selectAll()
+    _type(window, text)
+    _press(window, Key.Key_Return)
+    assert _shown(window) == [0]  # the last good filter, not an empty list
+    assert _looks(window) == ["invalid"]
+    assert window.filter_bar.problem.isVisible()
+    if correction is None:
+        assert not window.filter_bar.fix_btn.isVisible()
+    else:
+        window.filter_bar.fix_btn.click()
+        assert window.filter_edit.text() == correction
+        _press(window, Key.Key_Return)
+        assert _looks(window) == ["valid"] and _shown(window)
 
 
 def test_wrong_filter_is_not_applied_and_can_be_fixed(window):
@@ -105,7 +135,6 @@ def test_wrong_filter_is_not_applied_and_can_be_fixed(window):
     assert "ip.src" in window.filter_bar.message.text()
     window.filter_bar.fix_btn.click()
     assert window.filter_edit.text() == "ip.src == 10.0.0.9"
-    assert _looks(window) == ["valid"]
     _press(window, Key.Key_Return)
     assert _shown(window) == [2]
 

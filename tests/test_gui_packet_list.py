@@ -118,7 +118,8 @@ def test_protocol_chip_filters_and_combines_with_text(window):
 
 
 def test_filter_without_matches_offers_a_way_back(window):
-    window._filter_by("no such text")
+    window._filter_by("2265")
+    window._set_chip("SIP")  # nothing is both
     assert window.list_stack.currentIndex() == 1
     window._clear_filter()
     assert window.list_stack.currentIndex() == 0

@@ -27,5 +27,8 @@ fi
 
 .venv/bin/python -m PyInstaller packetbender.spec --noconfirm
 
+# Linux executables can't contain an icon, so register one with the desktop.
+QT_QPA_PLATFORM=offscreen dist/packetbender --install
+
 echo
 echo "Build complete: dist/packetbender"

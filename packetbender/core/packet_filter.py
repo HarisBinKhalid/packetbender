@@ -313,6 +313,50 @@ def parse(text: str, index: CaptureIndex | None = None) -> Filter | None:
     return Filter(_contains_text(text), False)
 
 
+def explain_no_match(text: str, index: CaptureIndex) -> FilterError:
+    """What to say about a filter that no packet matches. If plain text was
+    probably meant as an expression ("udpp", "port 5060"), offer that."""
+    text = text.strip()
+    if parse(text, index).is_expression:
+        return FilterError("No packets match this filter")
+    message = f"No packets contain “{text}”"
+    tokens = tokenize(text)
+    last = tokens[-1].key
+    if len(tokens) == 1:
+        endings = index.fields
+    else:  # "sip an" on the way to "sip and"
+        endings = ("and", "or") if tokens[0].key in index.fields else ()
+    unfinished = bool(last) and any(e.startswith(last) for e in endings)
+    if unfinished:
+        return FilterError(message, unfinished=True)
+    for candidate in _likely_expressions(text, tokens, index.fields):
+        try:
+            if parse(candidate, index).is_expression:
+                return FilterError(f"{message}. Did you mean {candidate}?", candidate)
+        except FilterError:
+            continue
+    return FilterError(message)
+
+
+def _likely_expressions(text: str, tokens: list[Token], fields: dict):
+    first = tokens[0]
+    rest = text[first.end:].strip()
+    names = {"ip": ["ip.addr"], "mac": ["eth.addr"]}.get(first.key, [])
+    names = names + ([first.key] if first.key in fields
+                     else get_close_matches(first.key, fields, 2, 0.6))
+    names += [n for n in fields if n.endswith(f".{first.key}")][:1]
+    for name in names:
+        if not rest:
+            yield name
+        elif fields[name].kind == FLAG:
+            yield f"{name} and {rest}"
+            yield f"{name} {rest}"
+        else:
+            yield f"{name} {rest}"
+            yield f"{name} == {rest}"
+            yield f"{name} contains {rest}"
+
+
 def _contains_text(text: str) -> Callable[[PacketView], bool]:
     needle = text.lower()
     return lambda view: needle in view.text()

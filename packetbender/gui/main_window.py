@@ -10,6 +10,7 @@ the packets that changed.
 from __future__ import annotations
 
 import copy
+import functools
 import os
 import time
 from contextlib import contextmanager
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
         self._chip = ""  # protocol being shown, "edited", or "" for all
         self._shown_chips: list | None = None
         self._indexed_records: list | None = None
+        self._views: list[PacketView] = []
 
         self._build_ui()
         self._preview_timer = QTimer(self)
@@ -237,7 +239,7 @@ class MainWindow(QMainWindow):
 
         search_row = QHBoxLayout()
         search_row.setContentsMargins(14, 0, 14, 0)
-        self.filter_bar = FilterBar()
+        self.filter_bar = FilterBar(self._has_matches)
         self.filter_edit = self.filter_bar.edit
         self.filter_bar.applied.connect(self._apply_filter)
         self.filter_bar.cleared.connect(self._clear_filter)
@@ -800,8 +802,12 @@ class MainWindow(QMainWindow):
     def _view(self, position: int, record) -> PacketView:
         return PacketView(
             record, position, self.packet_table.source.summary(position),
-            lambda: f"{self._row_text(position)} {record.searchable_text()}",
+            functools.cache(lambda: f"{self._row_text(position)} {record.searchable_text()}"),
         )
+
+    def _has_matches(self, found) -> bool:
+        """Whether a filter would show anything, with the current chip."""
+        return any(self._chip_matches(v.position) and found.matches(v) for v in self._views)
 
     def _row_text(self, position: int) -> str:
         source = self.packet_table.source
@@ -893,9 +899,8 @@ class MainWindow(QMainWindow):
         records, table = self.model.records, self.packet_table
         if records is not self._indexed_records:
             self._indexed_records = records
-            self.filter_bar.set_index(CaptureIndex(
-                [self._view(p, record) for p, record in enumerate(records)]
-            ))
+            self._views = [self._view(p, record) for p, record in enumerate(records)]
+            self.filter_bar.set_index(CaptureIndex(self._views))
         self._refresh_chips()
         self._refresh_scopes()
         self.save_action.setEnabled(bool(records))

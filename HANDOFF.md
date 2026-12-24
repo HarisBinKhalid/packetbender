@@ -50,8 +50,10 @@ keep it that way where possible. When making a change:
 - **Build scripts**: change `build.sh` and `build.ps1` together. They share
   `packetbender.spec`. `build.ps1` must keep CRLF line endings.
 - **Icon**: `assets/packetbender.ico` is generated from the logo in `theme.py`.
-  Run `python tools/make_icon.py` after changing the logo. Only the Windows
-  executable embeds it, as Linux executables can't.
+  Run `python tools/make_icon.py` after changing the logo. The Windows
+  executable embeds it. Linux executables can't, so `linux_desktop.py` installs
+  a launcher entry and icon; its file name must match the app ID passed to
+  `setDesktopFileName()`, or Wayland docks show a generic icon.
 - **Docs**: give commands for both when they differ.
 - **Verify**: CI runs the tests and builds and launches the executable on
   both. A change isn't done until both pass. If you only tested one OS
@@ -197,7 +199,8 @@ underlying traps are non-obvious and easy to reintroduce.
 - **The filter bar takes expressions or plain text.** `_is_expression()` in
   `packet_filter.py` decides which was meant. Text copied from packets
   (`a=sendrecv`, `<sip:x@example.com>;tag=1`) must keep working as text, while
-  a mistyped expression must raise `FilterError`, never silently match nothing.
+  a mistyped expression must raise `FilterError`. A filter matching no packets is
+  never applied (user request); `explain_no_match()` says why and suggests a fix.
   To add a field, add it to `FIELDS`; checking and suggestions follow.
 - **Editable values must look editable** (direct user request): `ValueDelegate`
   draws them as boxes, and anything read-only without a box and with a lock.
