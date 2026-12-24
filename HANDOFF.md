@@ -12,7 +12,7 @@ packet's L2-L4 fields. Think "Wireshark, but you can actually edit and save."
 
 The user is testing this against **real production SIP/RTP call captures**
 (one specific file referenced throughout development:
-`~/Work/Pcaps/AMR_320/2022-05-23_11-23-21__971547939795_0564140364__ID218241490.pcap`,
+`~/Work/Pcaps/AMR_320/AMR/2022-05-23_11-23-21__971547939795_0564140364__ID218241490.pcap`,
 2333 packets, AMR voice call signaling). When adding features or fixing bugs,
 prefer verifying against a real capture like this over synthetic test
 packets alone — several real bugs (see "Bugs found and fixed" below) only
@@ -20,28 +20,15 @@ showed up against real captured data, not hand-built Scapy packets.
 
 ## Current state
 
-Fully working, 71 passing tests, 15 commits, actively iterating based on
+Version 0.5.0, 71 passing tests, actively iterating based on
 direct user testing/feedback (not a spec handed down up front — the whole
-history is "try it, report what's broken or missing, fix it"). Not yet
-pushed to a GitHub remote (see "Immediate next step" below).
+history is "try it, report what's broken or missing, fix it"). Published
+on GitHub (see "Repository and CI" below).
 
 Read `CHANGELOG.md` top to bottom for the full feature/fix history — it's
 kept genuinely up to date, not an afterthought. `README.md` covers user-facing
 usage. This file covers what those two don't: internal design reasoning,
 traps for the next editor, and workflow/process notes.
-
-## Directory name situation (read this before doing anything filesystem-related)
-
-The repo currently lives at `/home/haris/development/PacketChanger` even
-though the project itself is named **PacketBender** everywhere else (package
-name, window title, pyproject.toml, README). The user asked for the folder
-to be renamed to match, it *was* renamed successfully mid-session, and then
-at some point silently reverted back to `PacketChanger` on disk (most likely
-the IDE's workspace binding restored its original root path — this wasn't a
-git operation, git history is untouched). If asked to rename it again, do it,
-verify with `ls`, but don't be surprised if it doesn't stick across
-IDE/session boundaries — that's environment behavior outside this repo's
-control, not a bug to chase.
 
 ## Architecture
 
@@ -202,30 +189,21 @@ underlying traps are non-obvious and easy to reintroduce.
   the fix and passes with it — every bug fix in this project's history
   followed that pattern (see commit messages for `git log`).
 
-## Immediate next step (in progress, interrupted)
+## Repository and CI
 
-The user asked how to publish this to their GitHub. `gh` CLI is installed
-and authenticated as **HarisBinKhalid** (repo/workflow scopes available). No
-git remote is configured yet (`git remote -v` is empty) — this repo has
-never been pushed anywhere. I asked the user to confirm repo name
-(`packetbender` recommended, matching the actual project name — NOT
-`PacketChanger`, the current stale folder name) and visibility
-(public/private) via `AskUserQuestion`, but the tool call errored out
-(`AbortError: Tool permission stream closed`) before an answer came back,
-and the conversation moved on to the folder-rename request instead. **This
-question was never actually answered by the user** — re-ask it, then run
-something like:
+The project is published at https://github.com/HarisBinKhalid/packetbender
+(remote `origin`, default branch `master`).
 
-```bash
-gh repo create <name> --public   # or --private
-git remote add origin git@github.com:HarisBinKhalid/<name>.git   # or https, matching `gh` config (currently https)
-git push -u origin master
-```
+`.github/workflows/tests.yml` runs on every push and pull request to
+`master`:
+- the test suite on Python 3.10, 3.11 and 3.12, with
+  `QT_QPA_PLATFORM=offscreen`
+- a smoke test that builds the standalone executable with `build.sh` and
+  checks that it launches
 
-(`gh repo create` can also do the push directly with `--source=. --push` —
-check current `gh` flags since these evolve.) Confirm before pushing, per
-standing instructions about actions visible to others / affecting shared
-state.
+CI uses `python -m pytest`, not bare `pytest`: the package isn't installed
+there, so `import packetbender` only resolves when the repo root is on
+`sys.path`.
 
 ## Standing user preferences observed this session
 
@@ -236,6 +214,5 @@ state.
   just "should work" reasoning from reading the code.
 - Comfortable with git commits happening per logical change without asking
   each time (this session made ~15 commits, one per feature/fix, all with
-  descriptive bodies) — but has NOT been asked about / hasn't approved a
-  `git push` yet. Don't push without confirming remote target + visibility
-  first (see above).
+  descriptive bodies) — but has not given standing approval for
+  `git push`. Ask before pushing.
