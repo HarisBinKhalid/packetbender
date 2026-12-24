@@ -8,14 +8,15 @@ filtered; use ``position_at_row`` / ``row_of`` to convert.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from PyQt6.QtCore import (
+    QAbstractProxyModel,
     QAbstractTableModel,
     QItemSelection,
     QItemSelectionModel,
     QModelIndex,
-    QSortFilterProxyModel,
     Qt,
     pyqtSignal,
 )
@@ -54,11 +55,18 @@ def _format_time(timestamp: float) -> str:
 
 
 class PacketTableModel(QAbstractTableModel):
+    """Works out a row only when it's shown, so size hardly matters."""
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.records: list = []
-        self._summaries: list[dict] = []
         self._start_time = 0.0
+        self._forget()
+
+    def _forget(self) -> None:
+        self._summaries: dict[int, dict] = {}  # of rows shown lately
+        self._counts: dict[str, int] | None = None
+        self._modified: int | None = None
 
     def set_records(self, records: list, reset: bool = False) -> None:
         """Show ``records``. When only some packets were replaced by edited
@@ -67,38 +75,38 @@ class PacketTableModel(QAbstractTableModel):
         if len(records) == len(self.records) and records and not reset:
             changed = [i for i, (a, b) in enumerate(zip(self.records, records)) if a is not b]
             self.records = records
-            for i in changed:
-                self._summaries[i] = self._summarize(records[i])
+            self._forget()
             if changed:
                 self.dataChanged.emit(
                     self.index(changed[0], 0), self.index(changed[-1], len(COLUMN_DEFS) - 1)
                 )
             return
-        known = {id(r): s for r, s in zip(self.records, self._summaries)}
         self.beginResetModel()
-        summaries = [known.get(id(r)) or self._summarize(r) for r in records]
-        self.records, self._summaries = records, summaries
-        self._start_time = summaries[0]["time"] if summaries else 0.0
+        self.records = records
+        self._forget()
+        self._start_time = records[0].time if records else 0.0
         self.endResetModel()
 
-    @staticmethod
-    def _summarize(record) -> dict:
-        summary = record.summary()
-        summary["modified"] = record.is_modified()
-        return summary
-
     def summary(self, position: int) -> dict:
-        return self._summaries[position]
+        found = self._summaries.get(position)
+        if found is None:
+            if len(self._summaries) > 500:
+                self._summaries.clear()
+            record = self.records[position]
+            found = self._summaries[position] = record.summary()
+            found["modified"] = record.differs
+        return found
 
     @property
     def modified_count(self) -> int:
-        return sum(1 for s in self._summaries if s["modified"])
+        if self._modified is None:
+            self._modified = sum(1 for r in self.records if r.differs)
+        return self._modified
 
     def protocol_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for s in self._summaries:
-            counts[s["proto"]] = counts.get(s["proto"], 0) + 1
-        return counts
+        if self._counts is None:
+            self._counts = dict(Counter(r.proto for r in self.records))
+        return self._counts
 
     def text(self, position: int, key: str) -> str:
         value = self._value(position, key)
@@ -109,13 +117,27 @@ class PacketTableModel(QAbstractTableModel):
     def _value(self, position: int, key: str):
         if key == "index":
             return position + 1  # numbered like Wireshark
-        value = self._summaries[position][key]
+        value = self.summary(position)[key]
         return value - self._start_time if key == "time" else value
 
-    def sort_value(self, position: int, column: int):
-        key, _label, _visible, numeric, _width = COLUMN_DEFS[column]
-        value = self._value(position, key)
-        return (float("-inf") if value is None else value) if numeric else str(value).lower()
+    def sort_key(self, column: int):
+        """A function from a position to what it's sorted by."""
+        key = COLUMN_DEFS[column][0]
+        records = self.records
+        if key == "index":
+            return None
+        if key in ("time", "length"):
+            return lambda p: getattr(records[p], key)
+        if key in ("proto", "info"):
+            return lambda p: getattr(records[p], key).lower()
+        name = {"src_port": "sport", "dst_port": "dport"}.get(key, key)
+        if name in ("src", "dst"):
+            return lambda p: getattr(records[p].head, name).lower()
+
+        def number(position: int):
+            value = getattr(records[position].head, name)
+            return -1 if value is None else value
+        return number
 
     # Qt overrides ------------------------------------------------------
     def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
@@ -137,7 +159,7 @@ class PacketTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         position, key = index.row(), COLUMN_DEFS[index.column()][0]
-        modified = self._summaries[position]["modified"]
+        modified = self.records[position].differs
         if role == Qt.ItemDataRole.DisplayRole:
             text = self.text(position, key)
             return f"{text}  ●" if key == "index" and modified else text
@@ -150,30 +172,124 @@ class PacketTableModel(QAbstractTableModel):
             if key == "index" and modified:
                 return "Edited since it was captured"
             if key == "time":
-                return _format_time(self._summaries[position]["time"])
+                return _format_time(self.records[position].time)
             if key == "info":
-                return self._summaries[position]["info"] or None
+                return self.summary(position)["info"] or None
         return None
 
 
-class PacketProxy(QSortFilterProxyModel):
-    """Shows a fixed set of positions. The filter isn't re-evaluated after
-    edits, so changing the very value you filtered by doesn't make the
-    packets vanish from under you."""
+_CELL_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+
+
+class PacketProxy(QAbstractProxyModel):
+    """Which positions are shown, and in what order. Qt's own version calls
+    back into Python for every comparison, which takes minutes for a large
+    capture; this sorts and filters everything at once.
+
+    The filter isn't re-evaluated after edits, so changing the very value you
+    filtered by doesn't make the packets vanish from under you."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.visible: set[int] | None = None
-        self.setDynamicSortFilter(False)
+        self._order = (0, Qt.SortOrder.AscendingOrder)
+        self._positions = range(0)  # by row
+        self._rows: dict[int, int] | None = None  # by position, made when needed
 
-    def filterAcceptsRow(self, source_row, _parent) -> bool:  # noqa: N802
-        return self.visible is None or source_row in self.visible
+    def setSourceModel(self, source) -> None:  # noqa: N802 - Qt override
+        super().setSourceModel(source)
+        source.modelAboutToBeReset.connect(self.beginResetModel)
+        source.modelReset.connect(self._on_reset)
+        source.dataChanged.connect(self._on_changed)
 
-    def lessThan(self, left, right) -> bool:  # noqa: N802
+    def _on_reset(self) -> None:
+        self._arrange()
+        self.endResetModel()
+
+    def _on_changed(self, _first, _last) -> None:
+        if len(self._positions):
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._positions) - 1, self.columnCount() - 1),
+            )
+
+    def _arrange(self) -> None:
         source = self.sourceModel()
-        return source.sort_value(left.row(), left.column()) < source.sort_value(
-            right.row(), right.column()
+        positions = range(len(source.records))
+        if self.visible is not None:
+            positions = sorted(p for p in self.visible if p < len(positions))
+        column, order = self._order
+        key = source.sort_key(column)
+        descending = order == Qt.SortOrder.DescendingOrder
+        if key is not None:
+            positions = sorted(positions, key=key, reverse=descending)
+        elif descending:
+            positions = positions[::-1]
+        self._positions, self._rows = positions, None
+
+    def set_visible(self, positions: set[int] | None) -> None:
+        self.beginResetModel()
+        self.visible = positions
+        self._arrange()
+        self.endResetModel()
+
+    def sort(self, column: int, order=Qt.SortOrder.AscendingOrder) -> None:
+        if (column, order) == self._order:
+            return
+        self.layoutAboutToBeChanged.emit()
+        old = self.persistentIndexList()
+        moved = [(self._positions[i.row()], i.column()) for i in old]
+        self._order = (column, order)
+        self._arrange()
+        self.changePersistentIndexList(
+            old, [self.index(self.row_of(p), c) for p, c in moved]
         )
+        self.layoutChanged.emit()
+
+    def position_at(self, row: int) -> int:
+        return self._positions[row]
+
+    def row_of(self, position: int) -> int | None:
+        if isinstance(self._positions, range):
+            return self._positions.index(position) if position in self._positions else None
+        if self._rows is None:
+            self._rows = {p: row for row, p in enumerate(self._positions)}
+        return self._rows.get(position)
+
+    # Qt overrides ------------------------------------------------------
+    def flags(self, index):
+        # Asked for every cell when selecting everything.
+        return _CELL_FLAGS
+
+    def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self._positions)
+
+    def columnCount(self, parent=QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(COLUMN_DEFS)
+
+    def index(self, row, column, parent=QModelIndex()):
+        if parent.isValid() or not (0 <= row < len(self._positions)
+                                    and 0 <= column < len(COLUMN_DEFS)):
+            return QModelIndex()
+        return self.createIndex(row, column)
+
+    def parent(self, _index=None):
+        return QModelIndex()
+
+    def mapToSource(self, index):  # noqa: N802
+        if not index.isValid():
+            return QModelIndex()
+        return self.sourceModel().index(self._positions[index.row()], index.column())
+
+    def mapFromSource(self, index):  # noqa: N802
+        row = self.row_of(index.row()) if index.isValid() else None
+        return QModelIndex() if row is None else self.index(row, index.column())
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        return self.sourceModel().data(self.mapToSource(index), role)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
+        return self.sourceModel().headerData(section, orientation, role)
 
 
 class PacketTable(QTableView):
@@ -187,6 +303,8 @@ class PacketTable(QTableView):
         self.proxy = PacketProxy(self)
         self.proxy.setSourceModel(self.source)
         self.setModel(self.proxy)
+        # A header that highlights selected columns checks every single cell.
+        self.horizontalHeader().setSelectionModel(QItemSelectionModel(self.proxy, self))
         self._quiet = False
 
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -228,39 +346,31 @@ class PacketTable(QTableView):
         if resized:
             self.proxy.visible = None
         self.source.set_records(records, reset)
-        if resized:
-            self._resort()
         self._quiet = False
 
     def set_visible_positions(self, positions: set[int] | None) -> None:
         self._quiet = True
-        self.proxy.visible = positions
-        self.proxy.invalidateFilter()
-        self._resort()
+        self.proxy.set_visible(positions)
         self._quiet = False
-
-    def _resort(self) -> None:
-        header = self.horizontalHeader()
-        self.proxy.sort(header.sortIndicatorSection(), header.sortIndicatorOrder())
 
     # Rows and positions ------------------------------------------------
     def row_count(self) -> int:
         return self.proxy.rowCount()
 
     def position_at_row(self, row: int) -> int:
-        return self.proxy.mapToSource(self.proxy.index(row, 0)).row()
+        return self.proxy.position_at(row)
 
     def row_of(self, position: int) -> int | None:
-        index = self.proxy.mapFromSource(self.source.index(position, 0))
-        return index.row() if index.isValid() else None
+        return self.proxy.row_of(position)
 
     def shown_positions(self) -> list[int]:
         return [self.position_at_row(r) for r in range(self.row_count())]
 
     def selected_positions(self) -> list[int]:
-        return sorted(
-            self.proxy.mapToSource(i).row() for i in self.selectionModel().selectedRows()
-        )
+        # By range, as everything may be selected.
+        rows = {row for part in self.selectionModel().selection()
+                for row in range(part.top(), part.bottom() + 1)}
+        return sorted(self.proxy.position_at(row) for row in rows)
 
     def highlight(self, positions: list[int]) -> None:
         """Select packets without reporting it as the user moving."""

@@ -72,13 +72,14 @@ packetbender/
     edits.py                 # Diff an edited packet, replay the changes on others
     packet_filter.py          # Filter language (parse, FilterError, suggest)
     pcap_model.py             # PcapModel (load/save) + PacketRecord (per-packet state + edits)
-    capture_file.py            # pcapng reader/writer and pcap writer (byte level)
+    decode.py, rewrite.py      # Reading and editing the main headers without Scapy
+    capture_file.py            # pcap and pcapng readers and writers (byte level)
     tcp_stream.py               # TCP renumbering, SIP messages spanning packets
     calls.py                     # Calls and RTP streams, and comparing two versions
     rtp_tools.py                 # Edits to a whole RTP stream, G.711, WAV reading
   gui/
     main_window.py            # Files, undo history, filtering, applying edits
-    packet_table.py            # Packet list (QAbstractTableModel + sort/filter proxy)
+    packet_table.py            # Packet list (table model + sort/filter proxy)
     packet_editor.py            # Editor panel; loads and writes back one record
     filter_bar.py                # Filter bar: suggestions, mistake highlighting
     apply_bar.py                 # Pending changes, scope and match options, Apply
@@ -95,7 +96,9 @@ build.sh, packetbender.spec       # PyInstaller standalone executable build
 
 `PcapModel.load(path)` produces a list of `PacketRecord`, one per packet.
 Each `PacketRecord` holds:
-- `packet` — the actual Scapy `Packet` object (mutated in place for edits)
+- the captured bytes, and the current ones if edited (`encode()`)
+- `head` — addresses, ports and where the payload is, read from the bytes
+- `packet` — the Scapy `Packet` (mutated in place for edits), built when asked for
 - `sip` / `rtp` / `sdp` / `xml` — parsed protocol-specific view, `None` if not
   detected. **SIP body containing SDP/XML does NOT set `record.sdp`/`record.xml`**
   — that's a GUI-level concern (the SIP tab's body sub-tabs parse/serialize
@@ -113,11 +116,30 @@ Scapy's dissection cache. **Every mutation path (single-packet edit, bulk
 edit) must go through this** — don't hand-roll a parallel path.
 
 Payloads are only re-serialized when the parsed view differs from
-`_synced_payload`, and `PcapModel.save()` skips records whose
+what the packet holds, and `PcapModel.save()` skips records whose
 `is_modified()` is false, so unedited data stays byte-identical. In the GUI,
 payload editors are likewise only written back when `_is_edited()`: Qt text
 widgets can't hold CRLF or every byte value. `tests/test_lossless_editing.py`
 covers this.
+
+### Large captures
+
+Captures with millions of packets must open, so **code that runs for every
+packet must not touch `record.packet`, `.sip`, `.rtp` or `.sdp`**: Scapy takes
+about 0.5 ms and 5 KB per packet, and these stay in memory once asked for. Use
+`head`, `kind`, `payload`, `rtp_header()`, `peek_sip()` and `differs` instead.
+Call `release()` on a record after applying edits to it.
+
+- `decode.py` returns `None` for anything unusual (tunnels, fragments), and
+  Scapy is used for that packet. `rewrite.py` does the same for edits. Both
+  must give exactly what Scapy would; `tests/test_large_captures.py` checks it.
+- `PacketTable` works out rows as they're shown. `PacketProxy` sorts and filters
+  a list of positions, since `QSortFilterProxyModel` calls back into Python for
+  every comparison.
+- Checking a filter while it's typed gives up after `QUICK_CHECK_S`; Enter
+  checks every packet.
+- Rough figures: 300,000 packets open in 7 s with 430 MB; 3.3 million in 100 s
+  with 3.7 GB.
 
 ### GUI structure
 
@@ -140,8 +162,7 @@ Selecting another packet applies a pending edit to its own packet only,
 whatever scope is chosen; an invalid edit blocks the switch. Filters aren't
 re-evaluated after an edit, so edited packets don't vanish from the list.
 
-`PacketRecord.encode()` remembers the built bytes because Scapy is slow
-(about 1 ms per packet). `apply_edits()` clears it.
+`PacketRecord.encode()` remembers the built bytes; `apply_edits()` clears them.
 
 ### TCP, calls and streams
 

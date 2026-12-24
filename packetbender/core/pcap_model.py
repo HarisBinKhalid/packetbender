@@ -1,294 +1,463 @@
-"""Loading, editing, and saving PCAP files with Scapy.
+"""Loading, editing, and saving captures.
 
-Every packet exposes its L2-L4 headers for generic editing (see
-``layer_fields``), plus a protocol-specific view of its payload when one
-is recognized (SIP, RTP, standalone SDP, or standalone XML today). Length
-and checksum fields are recomputed automatically on save unless the user
+A ``PacketRecord`` starts out as just the captured bytes and the few facts
+``decode`` reads from them. Scapy takes a packet apart only when something
+asks for ``record.packet``, which is what makes captures with hundreds of
+thousands of packets practical. SIP, RTP, SDP and XML payloads are likewise
+parsed on first use.
+
+Length and checksum fields are recomputed automatically unless the user
 explicitly pinned a value via the generic field editor.
 """
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import dataclass, field
+import copy
+import gc
+from contextlib import contextmanager
 
-from scapy.config import conf
 from scapy.layers.inet import IP
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
-from scapy.utils import PcapReader
+from scapy.utils import EDecimal
 
 from . import capture_file, tcp_stream
+from .decode import UDP_NUMBER, Decoder, Head, head_from_scapy, layer_class, tcp_flags
 from .layer_fields import COMPUTED_FIELDS, finalize_packet
+from .rewrite import rewrite
 from .rtp_message import RtpHeader, looks_like_rtp, parse_rtp, serialize_rtp
 from .sdp_message import SdpMessage, looks_like_sdp
 from .sip_message import SipMessage, looks_like_sip
 from .xml_message import looks_like_xml
 
+PROGRESS_STEP = 2000
 
-@dataclass
+_decoder: Decoder | None = None
+
+
+def _payload_kind(payload: bytes, is_udp: bool) -> str:
+    if looks_like_sip(payload):
+        return "sip"
+    if is_udp and looks_like_rtp(payload):
+        return "rtp"
+    if looks_like_sdp(payload):
+        return "sdp"
+    return "xml" if looks_like_xml(payload) else ""
+
+
 class PacketRecord:
-    index: int
-    packet: object  # scapy.packet.Packet
-    sip: SipMessage | None = None
-    rtp: RtpHeader | None = None
-    rtp_media: bytes = b""
-    # Standalone SDP/XML payloads (not carried inside a SIP body - that
-    # case is handled by the GUI parsing/serializing `sip.body` on the
-    # fly, since SDP/XML-in-SIP doesn't change how the packet is loaded).
-    sdp: SdpMessage | None = None
-    xml: str | None = None
-    # (layer_class_name, field_name) pairs the user explicitly pinned via
-    # the generic field editor - these are left alone on save instead of
-    # being recomputed.
-    manual_fields: set = field(default_factory=set)
-    # Where it came from: its connection, its block in a pcapng file, and
-    # the link-layer type its file declared.
-    tcp: tcp_stream.TcpOrigin | None = None
-    origin: capture_file.BlockOrigin | None = None
-    linktype: int | None = None
-    # On TCP a packet can hold more than one message, or part of one.
-    # `sip` is the first message that starts here, `sip_before` and
-    # `sip_after` the bytes around it, and `sip_rest` the end of it that
-    # later packets carry. See tcp_stream.
-    sip_before: bytes = b""
-    sip_after: bytes = b""
-    sip_rest: bytes = b""
-    continues: tcp_stream.SipPart | None = None
-    # The parsed payload as last read from / written to `packet`. Parsing
-    # normalizes formatting, so the payload is only re-serialized when
-    # this shows it was really edited.
-    _synced_payload: object = field(init=False, repr=False, default=None)
+    """One packet of the capture.
 
-    # Captured bytes, kept here because Packet.copy() drops `original`.
-    _captured: bytes = field(init=False, repr=False, default=b"")
+    ``sip``, ``rtp``, ``sdp`` and ``xml`` are the payload as something that
+    can be edited; at most one of them is set. SDP or XML carried *inside* a
+    SIP body isn't, as the GUI edits that through ``sip.body``. Call
+    ``apply_edits()`` after changing one of them, or ``packet``.
 
-    # Result of encode(), until the next apply_edits().
-    _encoded: bytes | None = field(init=False, repr=False, default=None)
+    ``manual_fields`` holds the (layer class name, field name) pairs the user
+    pinned, which aren't recomputed.
 
-    def __post_init__(self) -> None:
-        self._captured = self.packet.original
-        self._synced_payload = self._payload_state()
+    ``tcp``, ``origin`` and ``linktype`` say where the packet came from: its
+    connection, its block in a pcapng file, and its link-layer type.
+
+    On TCP a packet can hold more than one message, or part of one. ``sip`` is
+    the first message that starts here, ``sip_before`` and ``sip_after`` the
+    bytes around it, and ``sip_rest`` the end of it that later packets carry.
+    ``continues`` is set on those. See ``tcp_stream``.
+    """
+
+    __slots__ = (
+        "index", "time_ns", "wirelen", "linktype", "origin", "tcp",
+        "sip_before", "sip_after", "sip_rest", "continues",
+        "_raw", "_layer", "_packet", "_encoded", "_head", "_kind", "_parsed", "_media",
+        "_manual", "facts", "__weakref__",
+    )
+
+    def __init__(self, index: int, data: bytes | None, linktype: int | None,
+                 time_ns: int = 0, wirelen: int | None = None,
+                 origin: capture_file.BlockOrigin | None = None) -> None:
+        self.index, self.time_ns, self.wirelen = index, time_ns, wirelen
+        self.linktype, self.origin = linktype, origin
+        self.tcp: tcp_stream.TcpOrigin | None = None
+        self.sip_before = self.sip_after = self.sip_rest = b""
+        self.continues: tcp_stream.SipPart | None = None
+        # A pcapng packet's bytes are in its block already.
+        self._raw = data if origin is None else None
+        self._layer = None  # Scapy's class, if the link type is misleading
+        self._packet = None
+        self._encoded: bytes | None = None  # the current bytes, if edited
+        self._head: Head | None = None
+        self._kind: str | None = None  # what the payload is; None until known
+        self._parsed = None  # the payload, taken apart
+        self._media = b""
+        self._manual: set | None = None
+        self.facts = None  # what calls.analyse() found, until the next edit
 
     @classmethod
     def from_packet(cls, index: int, pkt) -> "PacketRecord":
-        """Wrap a packet, detecting what its payload carries."""
-        record = cls(index=index, packet=pkt)
-        if pkt.haslayer(Raw):
-            payload = bytes(pkt[Raw].load)
-            if looks_like_sip(payload):
-                record.sip = SipMessage.parse(payload)
-            elif pkt.haslayer("UDP") and looks_like_rtp(payload):
-                parsed = parse_rtp(payload)
-                if parsed is not None:
-                    record.rtp, record.rtp_media = parsed
-            elif looks_like_sdp(payload):
-                record.sdp = SdpMessage.parse(payload)
-            elif looks_like_xml(payload):
-                record.xml = payload.decode("utf-8", errors="replace")
-        record._synced_payload = record._payload_state()
+        """Wrap a Scapy packet."""
+        data = getattr(pkt, "original", b"") or bytes(pkt)
+        record = cls(index, data, capture_file.link_number(type(pkt)),
+                     int(EDecimal(pkt.time) * 1_000_000_000), getattr(pkt, "wirelen", None))
+        record._layer = type(pkt)
         return record
+
+    def __copy__(self) -> "PacketRecord":
+        new = PacketRecord.__new__(PacketRecord)
+        for name in _COPIED:
+            setattr(new, name, getattr(self, name))
+        return new
+
+    def __deepcopy__(self, memo) -> "PacketRecord":
+        new = copy.copy(self)
+        new._packet = copy.deepcopy(self._packet, memo)
+        if self._parsed is not None and not isinstance(self._parsed, str):
+            new._parsed = copy.deepcopy(self._parsed, memo)
+        new._manual = None if self._manual is None else set(self._manual)
+        return new
 
     def reverted(self) -> "PacketRecord":
         """A fresh copy of this packet as it was captured."""
-        pkt = type(self.packet)(self._captured)
-        for name in ("time", "wirelen", "sniffed_on", "direction", "comments"):
-            value = getattr(self.packet, name, None)
-            if value is not None:
-                setattr(pkt, name, value)
-        record = PacketRecord.from_packet(self.index, pkt)
-        record.tcp, record.origin, record.linktype = self.tcp, self.origin, self.linktype
+        record = PacketRecord(self.index, self._raw, self.linktype, self.time_ns,
+                              self.wirelen, self.origin)
+        record._layer, record.tcp = self._layer, self.tcp
         if self.tcp is not None:
             # Messages on TCP are found by looking at the whole connection,
             # which tcp_stream.settle() does next.
-            record.sip = None
-            record.mark_synced()
+            record._kind = ""
         return record
 
+    # Bytes -------------------------------------------------------------
     @property
     def captured(self) -> bytes:
-        return self._captured
-
-    def mark_synced(self) -> None:
-        """The parsed payload was just read from the packet."""
-        self._synced_payload = self._payload_state()
-
-    def replace_payload(self, payload: bytes) -> None:
-        self._set_raw_payload(payload)
-        self.mark_synced()
-        self.apply_edits()
-
-    def _payload_state(self):
-        if self.sip is not None:
-            headers = tuple((h.name, h.value) for h in self.sip.headers)
-            return self.sip.start_line, headers, self.sip.body
-        if self.rtp is not None:
-            return serialize_rtp(self.rtp, self.rtp_media)
-        if self.sdp is not None:
-            return self.sdp.serialize()
-        return self.xml
+        return self._raw if self.origin is None else self.origin.data
 
     def encode(self) -> bytes:
-        """The packet's bytes. Building a packet is slow, so the result is
-        remembered; call this only once editing is done. Raises whatever
-        Scapy raises if a field holds an invalid value."""
-        if self._encoded is None:
-            self._encoded = bytes(self.packet)
+        """The packet's current bytes. Building one with Scapy is slow, so
+        the result is remembered; call this only once editing is done. Raises
+        whatever Scapy raises if a field holds an invalid value."""
+        if self._encoded is not None:
+            return self._encoded
+        captured = self.captured
+        if self._packet is None:
+            return captured
+        built = bytes(self._packet)
+        self._encoded = captured if built == captured else built
         return self._encoded
 
+    @property
+    def differs(self) -> bool:
+        """Whether an edit that was applied left it different from what was
+        captured. Quick, unlike ``is_modified``."""
+        if self._packet is None and self._encoded is None:
+            return False
+        return self.encode() != self.captured
+
     def is_modified(self) -> bool:
-        """Whether this packet differs from what was captured."""
-        return (
-            self._payload_state() != self._synced_payload
-            or (self._encoded or bytes(self.packet)) != self._captured
-        )
+        """Like ``differs``, but also notices edits not applied yet."""
+        if self._parsed is not None and self._payload_is_edited():
+            return True
+        if self._packet is not None and self._encoded is None:
+            return bytes(self._packet) != self.captured
+        return self.differs
+
+    # Scapy -------------------------------------------------------------
+    def _dissect(self):
+        data = self.encode()
+        layer = self._layer or layer_class(self.linktype)
+        try:
+            packet = Raw(data) if layer is None else layer(data)
+        except Exception:  # noqa: BLE001 - Scapy choked on it
+            packet = Raw(data)
+        packet.time = EDecimal(self.time_ns) / 1_000_000_000
+        packet.wirelen = self.wirelen
+        return packet
 
     @property
-    def has_sip(self) -> bool:
-        return self.sip is not None
+    def packet(self):
+        """The packet as Scapy sees it, for looking at and editing fields."""
+        if self._packet is None:
+            self._packet = self._dissect()
+        return self._packet
+
+    @packet.setter
+    def packet(self, value) -> None:
+        self._packet = value
+
+    @property
+    def is_dissected(self) -> bool:
+        """Whether ``packet`` is in use, and may hold edits of its own."""
+        return self._packet is not None
+
+    def _peek(self):
+        """Like ``packet``, without keeping it in memory."""
+        return self._dissect() if self._packet is None else self._packet
+
+    def release(self) -> None:
+        """Keep only the bytes, as the rest takes several times the memory
+        and can be worked out again. Any edits must have been applied."""
+        self.encode()
+        self._packet = None
+        if self.tcp is None or self._kind != "sip":
+            # Messages on TCP depend on other packets too.
+            self._parsed, self._media = None, b""
+
+    # The main facts ----------------------------------------------------
+    @property
+    def head(self) -> Head:
+        if self._head is None:
+            global _decoder
+            if _decoder is None:
+                _decoder = Decoder()
+            linktype = self.linktype
+            if self._layer is not None:
+                linktype = {Ether: 1, IP: 228}.get(self._layer, linktype)
+            self._head = _decoder.decode(self.encode(), linktype) or head_from_scapy(self._peek())
+        return self._head
+
+    @property
+    def payload(self) -> bytes:
+        """What the transport layer carries, if Scapy leaves it as data."""
+        head = self.head
+        if head.transport >= 0:
+            return self.encode()[head.start:head.end]
+        if head.proto in ("ESP", "AH", "SCTP"):
+            return b""
+        packet = self._peek()
+        return bytes(packet[Raw].load) if packet.haslayer(Raw) else b""
+
+    @property
+    def kind(self) -> str:
+        """"sip", "rtp", "sdp", "xml", or "" for anything else."""
+        if self._kind is None:
+            self._kind = _payload_kind(self.payload, self.head.number == UDP_NUMBER)
+        return self._kind
+
+    @property
+    def time(self) -> float:
+        return self.time_ns / 1_000_000_000
+
+    @property
+    def length(self) -> int:
+        return len(self.encode())
+
+    def has_layer(self, name: str) -> bool:
+        head = self.head
+        if head.transport >= 0 or head.proto == name:
+            return head.proto == name
+        return bool(self._peek().haslayer(name))
+
+    def mac_addresses(self) -> list[str]:
+        """Source and destination, or nothing if it isn't Ethernet."""
+        if (self._layer or layer_class(self.linktype)) is not Ether or self.length < 14:
+            return []
+        data = self.encode()
+        return [data[6:12].hex(":"), data[:6].hex(":")]
+
+    def rtp_header(self) -> RtpHeader | None:
+        """The RTP header for reading only, without keeping it in memory."""
+        if self._parsed is not None:
+            return self.rtp
+        return RtpHeader.parse(self.payload) if self.kind == "rtp" else None
+
+    # The payload, taken apart -------------------------------------------
+    def _parse(self, payload: bytes):
+        kind = self.kind
+        if kind == "sip":
+            return SipMessage.parse(payload)
+        if kind == "rtp":
+            return parse_rtp(payload)
+        if kind == "sdp":
+            return SdpMessage.parse(payload)
+        return payload.decode("utf-8", errors="replace") if kind == "xml" else None
+
+    def _view(self, kind: str):
+        if self.kind != kind:
+            return None
+        if self._parsed is None:
+            self._parsed = self._parse(self.payload)
+            if kind == "rtp":
+                self._parsed, self._media = self._parsed
+        return self._parsed
+
+    def _set_view(self, kind: str, value) -> None:
+        if value is not None:
+            self._kind, self._parsed = kind, value
+        elif self.kind == kind:
+            self._kind, self._parsed = "", None
+
+    sip = property(lambda self: self._view("sip"), lambda self, v: self._set_view("sip", v))
+    rtp = property(lambda self: self._view("rtp"), lambda self, v: self._set_view("rtp", v))
+    sdp = property(lambda self: self._view("sdp"), lambda self, v: self._set_view("sdp", v))
+    xml = property(lambda self: self._view("xml"), lambda self, v: self._set_view("xml", v))
+
+    def peek_sip(self) -> SipMessage | None:
+        """The SIP message for reading only, without keeping it in memory."""
+        if self._parsed is not None or self.kind != "sip":
+            return self.sip
+        return SipMessage.parse(self.payload)
+
+    @property
+    def rtp_media(self) -> bytes:
+        if self._parsed is None:  # without keeping it in memory
+            return parse_rtp(self.payload)[1] if self.kind == "rtp" else b""
+        return self._media if self.rtp is not None else b""
+
+    @rtp_media.setter
+    def rtp_media(self, media: bytes) -> None:
+        if self.rtp is not None:
+            self._media = media
+
+    @property
+    def manual_fields(self) -> set:
+        if self._manual is None:
+            self._manual = set()
+        return self._manual
+
+    has_sip = property(lambda self: self.kind == "sip")
+    has_rtp = property(lambda self: self.kind == "rtp")
+    has_sdp = property(lambda self: self.kind == "sdp")
+    has_xml = property(lambda self: self.kind == "xml")
 
     @property
     def is_sip_part(self) -> bool:
         """Whether all this packet has is a later part of a message."""
-        return self.continues is not None and self.sip is None
+        return self.continues is not None and not self.has_sip
+
+    def show_sip(self, message: SipMessage | None) -> None:
+        """Set the message found on a TCP connection."""
+        if message is not None or self.has_sip or self.continues is not None:
+            self._kind, self._parsed = "sip" if message is not None else "", message
+        self.facts = None
+
+    # For the packet list -----------------------------------------------
+    @property
+    def proto(self) -> str:
+        kind = self.kind
+        if self.is_sip_part:
+            return "SIP"
+        if kind == "sip":
+            return "SIP/SDP" if self.peek_sip().content_type() == "application/sdp" else "SIP"
+        return kind.upper() or self.head.proto
 
     @property
-    def has_rtp(self) -> bool:
-        return self.rtp is not None
-
-    @property
-    def has_sdp(self) -> bool:
-        return self.sdp is not None
-
-    @property
-    def has_xml(self) -> bool:
-        return self.xml is not None
+    def info(self) -> str:
+        if self.is_sip_part:
+            return f"Continues {self.continues.start_line}"
+        kind, head = self.kind, self.head
+        if kind == "sip":
+            sip = self.peek_sip()
+            method = sip.cseq_method() if sip.is_response() else None
+            return f"{sip.start_line} ({method})" if method else sip.start_line
+        if kind == "rtp":
+            rtp = self.rtp_header()
+            return (f"PT={rtp.payload_type} Seq={rtp.sequence} "
+                    f"TS={rtp.timestamp} SSRC=0x{rtp.ssrc:08x}")
+        if kind == "sdp":
+            name = next((line.value for line in self.sdp.lines if line.type == "s"), "")
+            return f"SDP {name}".strip()
+        if kind == "xml":
+            return self.payload[:400].decode("utf-8", "replace").lstrip()[:80].split("\n", 1)[0]
+        if head.transport >= 0:
+            route = f"{head.sport} → {head.dport}"
+            if head.proto == "TCP":
+                route += f" [{tcp_flags(self.encode(), head.transport)}]"
+            return f"{route} {head.end - head.start} bytes"
+        packet = self._peek()
+        if head.proto in ("TCP", "UDP"):
+            layer = packet[head.proto]
+            flags = f" [{layer.flags}]" if head.proto == "TCP" else ""
+            return f"{head.sport} → {head.dport}{flags} {len(layer.payload)} bytes"
+        if head.proto == "ESP":
+            spi = packet.lastlayer().original[:4]
+            return f"Encrypted, SPI 0x{spi.hex()}" if len(spi) == 4 else "Encrypted"
+        return packet.lastlayer().summary() if type(packet) is not Raw else ""
 
     def summary(self) -> dict:
-        pkt = self.packet
-        src = dst = proto = info = ""
-        src_port = dst_port = ttl = None
-        length = len(pkt) if self._encoded is None else len(self._encoded)
-        timestamp = float(getattr(pkt, "time", 0.0))
-
-        if pkt.haslayer("IP"):
-            ip = pkt["IP"]
-            src, dst = ip.src, ip.dst
-            ttl = ip.ttl
-        elif pkt.haslayer("IPv6"):
-            ip6 = pkt["IPv6"]
-            src, dst = ip6.src, ip6.dst
-            ttl = ip6.hlim
-
-        if pkt.haslayer("UDP"):
-            src_port, dst_port = pkt["UDP"].sport, pkt["UDP"].dport
-        elif pkt.haslayer("TCP"):
-            src_port, dst_port = pkt["TCP"].sport, pkt["TCP"].dport
-
-        if self.is_sip_part:
-            proto = "SIP"
-        elif self.has_sip:
-            proto = "SIP/SDP" if self.sip.content_type() == "application/sdp" else "SIP"
-        elif self.has_rtp:
-            proto = "RTP"
-        elif self.has_sdp:
-            proto = "SDP"
-        elif self.has_xml:
-            proto = "XML"
-        elif pkt.haslayer("DNS"):
-            proto = "DNS"
-        elif pkt.haslayer("UDP"):
-            proto = "UDP"
-        elif pkt.haslayer("TCP"):
-            proto = "TCP"
-        elif pkt.haslayer("ICMP"):
-            proto = "ICMP"
-        elif pkt.haslayer("ARP"):
-            proto = "ARP"
-        else:
-            proto = pkt.__class__.__name__
-
-        if self.is_sip_part:
-            info = f"Continues {self.continues.start_line}"
-        elif self.sip is not None:
-            info = self.sip.start_line
-            if self.sip.is_response():
-                method = self.sip.cseq_method()
-                if method:
-                    info = f"{info} ({method})"
-        elif self.rtp is not None:
-            info = (
-                f"PT={self.rtp.payload_type} Seq={self.rtp.sequence} "
-                f"TS={self.rtp.timestamp} SSRC=0x{self.rtp.ssrc:08x}"
-            )
-        elif self.sdp is not None:
-            session_name = next((l.value for l in self.sdp.lines if l.type == "s"), "")
-            info = f"SDP {session_name}".strip()
-        elif self.xml is not None:
-            stripped = self.xml.lstrip()
-            info = stripped[:80].split("\n", 1)[0]
-        elif proto == "TCP":
-            info = f"{src_port} → {dst_port} [{pkt['TCP'].flags}] {len(pkt['TCP'].payload)} bytes"
-        elif proto == "UDP":
-            info = f"{src_port} → {dst_port} {len(pkt['UDP'].payload)} bytes"
-        else:
-            info = pkt.lastlayer().summary() if type(pkt) is not Raw else ""
-
+        head = self.head
         return {
-            "index": self.index,
-            "time": timestamp,
-            "src": src,
-            "dst": dst,
-            "src_port": src_port,
-            "dst_port": dst_port,
-            "ttl": ttl,
-            "proto": proto,
-            "length": length,
-            "info": info,
+            "index": self.index, "time": self.time, "src": head.src, "dst": head.dst,
+            "src_port": head.sport, "dst_port": head.dport, "ttl": head.ttl,
+            "proto": self.proto, "length": self.length, "info": self.info,
         }
 
     def searchable_text(self) -> str:
         """Every piece of text worth matching against a filter string,
-        beyond what's already shown in the packet list columns - SIP
-        headers/body, RTP fields, SDP lines, XML content."""
-        parts = [self.summary()["info"]]
+        beyond what's already shown in the packet list columns."""
+        text = self.info
+        if self.kind == "rtp":
+            rtp = self.rtp_header()
+            text += f" {rtp.payload_type} {rtp.sequence} {rtp.timestamp} {rtp.ssrc:08x}"
+        elif self.kind:
+            content = self.payload[len(self.sip_before):] + self.sip_rest
+            text += " " + content.decode("utf-8", errors="replace")
+        return text.lower()
 
-        if self.sip is not None:
-            parts.append(self.sip.start_line)
-            for header in self.sip.headers:
-                parts.append(header.name)
-                parts.append(header.value)
-            parts.append(self.sip.body.decode("utf-8", errors="replace"))
-        if self.rtp is not None:
-            parts.append(f"{self.rtp.payload_type} {self.rtp.sequence} "
-                          f"{self.rtp.timestamp} {self.rtp.ssrc:08x}")
-        if self.sdp is not None:
-            for line in self.sdp.lines:
-                parts.append(f"{line.type}={line.value}")
-        if self.xml is not None:
-            parts.append(self.xml)
+    # Applying edits ----------------------------------------------------
+    def _rewrite(self, payload: bytes | None = None, **fields) -> bool:
+        if self._packet is not None or self._manual:
+            return False
+        data = rewrite(self.encode(), self.head, payload, **fields)
+        if data is None:
+            return False
+        self._encoded, self._head, self.facts = data, None, None
+        return True
 
-        return " ".join(parts).lower()
+    def set_header(self, **fields) -> bool:
+        """Change some of ``src``, ``dst``, ``ttl``, ``sport``, ``dport``,
+        ``seq`` and ``ack`` without Scapy. False if this packet needs it."""
+        return self._rewrite(**fields)
+
+    def replace_payload(self, payload: bytes) -> None:
+        self._kind, self._parsed = "", None
+        if not self._rewrite(payload):
+            self._set_raw_payload(payload)
+            self.apply_edits()
+
+    def current_payload(self) -> bytes:
+        """The payload in ``packet``, which may have been edited itself."""
+        if self._packet is None:
+            return self.payload
+        return bytes(self._packet[Raw].load) if self._packet.haslayer(Raw) else b""
+
+    def _payload_is_edited(self) -> bool:
+        """Whether the parsed payload says something else than the packet.
+        Parsing normalizes formatting, so the packet's is parsed again rather
+        than comparing bytes."""
+        current = self.current_payload()
+        if self._kind == "sip":
+            end = len(current) - len(self.sip_after)
+            message = SipMessage.parse(current[len(self.sip_before):end] + self.sip_rest)
+            if message is not None:
+                message.missing = self._parsed.missing
+            return message != self._parsed
+        if self._kind == "rtp":
+            return serialize_rtp(self._parsed, self._media) != current
+        return self._parse(current) != self._parsed
 
     def apply_edits(self) -> None:
         """Write payload-level edits (SIP/RTP/SDP/XML), if any, back into
         the packet, then recompute length/checksum fields that weren't
         manually pinned."""
-        self._encoded = None
-        if self._payload_state() == self._synced_payload:
-            pass
-        elif self.sip is not None:
-            message = self.sip.serialize(fix_content_length=True)
-            self._set_raw_payload(self.sip_before + self._own_part(message) + self.sip_after)
-        elif self.rtp is not None:
-            new_payload = serialize_rtp(self.rtp, self.rtp_media)
-            self._set_raw_payload(new_payload)
-        elif self.sdp is not None:
-            self._set_raw_payload(self.sdp.serialize())
-        elif self.xml is not None:
-            self._set_raw_payload(self.xml.encode("utf-8"))
-        # Read after serializing, which may itself update Content-Length.
-        self._synced_payload = self._payload_state()
+        payload = None
+        if self._parsed is None:
+            if self._kind != "" or self.tcp is None:
+                self._kind = None  # the payload itself may have been edited
+        elif self._payload_is_edited():
+            if self._kind == "sip":
+                message = self._parsed.serialize(fix_content_length=True)
+                payload = self.sip_before + self._own_part(message) + self.sip_after
+            elif self._kind == "rtp":
+                payload = serialize_rtp(self._parsed, self._media)
+            elif self._kind == "sdp":
+                payload = self._parsed.serialize()
+            else:
+                payload = self._parsed.encode("utf-8")
+        if self._packet is None and self._encoded is not None and payload is None:
+            return  # nothing changed since these bytes were made
+        if self._rewrite(payload):
+            return
+        if payload is not None:
+            self._set_raw_payload(payload)
 
         pkt = self.packet
         for layer_name, fields in COMPUTED_FIELDS.items():
@@ -296,12 +465,13 @@ class PacketRecord:
                 continue
             layer = pkt[layer_name]
             for f in fields:
-                if (layer_name, f) in self.manual_fields:
+                if self._manual and (layer_name, f) in self._manual:
                     continue
                 if f in layer.fields:
                     del layer.fields[f]
 
         finalize_packet(pkt)
+        self._encoded = self._head = self.facts = None
 
     def _own_part(self, message: bytes) -> bytes:
         """The part of the message that goes in this packet. The end stays in
@@ -310,7 +480,7 @@ class PacketRecord:
             return message
         if message.endswith(self.sip_rest):
             return message[:-len(self.sip_rest)]
-        size = len(self.packet[Raw].load) - len(self.sip_before) - len(self.sip_after)
+        size = len(self.current_payload()) - len(self.sip_before) - len(self.sip_after)
         self.sip_rest = message[size:]
         return message[:size]
 
@@ -322,20 +492,36 @@ class PacketRecord:
             self.packet = pkt / Raw(load=payload)
 
 
-def _try_redissect(raw_bytes: bytes):
-    """A packet that dissected as bare Raw means Scapy either didn't
-    recognize the capture's link-layer type or crashed while dissecting
-    it. Most real-world captures are Ethernet even when metadata says
-    otherwise (e.g. tools that mislabel the linktype), so retry as
-    Ethernet, then as a bare IP packet, before giving up."""
+_COPIED = [name for name in PacketRecord.__slots__ if name != "__weakref__"]
+
+
+def _find_layer(data: bytes):
+    """A link type Scapy doesn't recognize (or that crashed it) may just be
+    mislabelled. Most real captures are Ethernet, so try that, then a bare
+    IP packet, before giving up."""
     for cls in (Ether, IP):
         try:
-            candidate = cls(raw_bytes)
-        except Exception:
+            candidate = cls(data)
+        except Exception:  # noqa: BLE001
             continue
         if candidate.haslayer("IP") or candidate.haslayer("IPv6") or candidate.haslayer("ARP"):
-            return candidate
+            return cls
     return None
+
+
+@contextmanager
+def uncollected():
+    """Python looks for reference cycles over and over while many objects are
+    being made. A capture has none, and with millions of packets those
+    searches would take most of the time."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.freeze()  # leave what was loaded out of later searches
+        if was_enabled:
+            gc.enable()
 
 
 class PcapModel:
@@ -346,9 +532,7 @@ class PcapModel:
         # rather than changing them, so these stay as they were captured.
         self.captured: list[PacketRecord] = self.records
         self.linktype: int | None = None
-        self._container: capture_file.PcapngFile | None = None
-        self._nanoseconds = False
-        self._snaplen: int | None = None
+        self._source: capture_file.CaptureInfo | None = None
         # Set when the capture's link-layer type isn't one Scapy has a
         # dissector for, so every packet loaded as opaque bytes instead of
         # being parsed into Ethernet/IP/etc. Surfaced by the GUI so this
@@ -359,47 +543,36 @@ class PcapModel:
         """Read a capture, replacing the current one only if it all loads.
         ``progress(count)`` is called now and then, and may raise to
         cancel."""
+        global _decoder
         records: list[PacketRecord] = []
         unrecognized_count = 0
+        _decoder = Decoder()  # Scapy layers may have been added since
 
-        container, nanoseconds, linktype, snaplen = None, False, None, None
-        if capture_file.is_pcapng(path):
-            # Link-layer types belong to interfaces here, so there's no
-            # single one to report; None means "not applicable".
-            container, packets = capture_file.read_pcapng(path)
-            source = nullcontext()
-        else:
-            source = PcapReader(path)
-            linktype, nanoseconds, snaplen = source.linktype, source.nano, source.snaplen
-            packets = ((pkt, None) for pkt in source)
-        with source:
-            for i, (pkt, origin) in enumerate(packets):
-                if type(pkt) is Raw:
-                    resolved = _try_redissect(bytes(pkt))
-                    if resolved is not None:
-                        resolved.time, resolved.wirelen = pkt.time, pkt.wirelen
-                        pkt = resolved
-                    else:
-                        unrecognized_count += 1
-
-                record = PacketRecord.from_packet(i, pkt)
-                record.origin, record.linktype = origin, linktype
+        with uncollected(), capture_file.open_capture(path) as (source, packets):
+            for i, (data, linktype, time_ns, wirelen, origin) in enumerate(packets):
+                record = PacketRecord(i, data, linktype, time_ns, wirelen, origin)
+                head = _decoder.decode(data, linktype)
+                if head is not None:
+                    record._head = head
+                elif layer_class(linktype) is None or type(record._peek()) is Raw:
+                    record._layer = _find_layer(data)
+                    unrecognized_count += record._layer is None
+                record.kind  # noqa: B018 - found now, while there's a progress bar
                 records.append(record)
-                if progress is not None and i % 250 == 249:
+                if progress is not None and i % PROGRESS_STEP == PROGRESS_STEP - 1:
                     progress(i + 1)
-        tcp_stream.link(records)
+            tcp_stream.link(records)
 
         self.records = self.captured = records
         self.path = path
-        self.linktype = linktype
-        self._container, self._nanoseconds = container, nanoseconds
-        self._snaplen = snaplen
+        self.linktype = source.linktype
+        self._source = source
 
         if unrecognized_count:
             if self.linktype is None:
                 linktype_desc = "This capture's link-layer type"
             else:
-                known_cls = conf.l2types.num2layer.get(self.linktype)
+                known_cls = layer_class(self.linktype)
                 suffix = "" if known_cls is None else f" ({known_cls.__name__})"
                 linktype_desc = f"Link-layer type {self.linktype}{suffix}"
             self.unrecognized_linktype_warning = (
@@ -412,7 +585,7 @@ class PcapModel:
 
     @property
     def is_pcapng(self) -> bool:
-        return self._container is not None
+        return self._source is not None and self._source.is_pcapng
 
     def save(self, path: str, records: list[PacketRecord] | None = None) -> str:
         """Write the capture, or just the given ``records``, to a file: a
@@ -427,7 +600,7 @@ class PcapModel:
                 record.apply_edits()
 
         if path.lower().endswith(".pcapng"):
-            capture_file.write_pcapng(path, records, self._container)
+            capture_file.write_pcapng(path, records, self._source)
             return ""
-        capture_file.write_pcap(path, records, self._nanoseconds, self._snaplen)
-        return capture_file.loses_when_saved_as_pcap(self._container, records)
+        capture_file.write_pcap(path, records, self._source)
+        return capture_file.loses_when_saved_as_pcap(self._source, records)

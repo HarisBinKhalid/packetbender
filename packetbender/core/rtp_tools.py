@@ -11,7 +11,7 @@ import copy
 import ipaddress
 import wave
 from array import array
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from .calls import RtpPacket, RtpStream
 
@@ -194,8 +194,7 @@ def plan(stream: RtpStream, edit: StreamEdit) -> list[RtpPacket]:
     result = []
     for number, packet in zip(numbers, stream.packets):
         is_type = packet.payload_type == edit.from_type
-        result.append(replace(
-            packet,
+        result.append(packet._replace(
             sequence=(number + move) & 0xFFFF,
             timestamp=(packet.timestamp + ticks) & 0xFFFFFFFF,
             ssrc=packet.ssrc if edit.ssrc is None else edit.ssrc,
@@ -247,14 +246,17 @@ def apply(records: list, stream: RtpStream, edit: StreamEdit, progress=None) -> 
         for name in ("sequence", "timestamp", "ssrc", "payload_type"):
             if getattr(record.rtp, name) != getattr(new, name):
                 setattr(record.rtp, name, getattr(new, name))
-        udp = record.packet["UDP"]
-        for layer, name, value in ((udp.underlayer, "src", edit.src), (udp, "sport", edit.sport),
-                                   (udp.underlayer, "dst", edit.dst), (udp, "dport", edit.dport)):
-            if value is not None and getattr(layer, name) != value:
-                setattr(layer, name, value)
+        ends = {name: value for name in ("src", "sport", "dst", "dport")
+                if (value := getattr(edit, name)) is not None
+                and value != getattr(record.head, name)}
+        if ends and not record.set_header(**ends):
+            udp = record.packet["UDP"]
+            for name, value in ends.items():
+                setattr(udp if name.endswith("port") else udp.underlayer, name, value)
         if record.is_modified() or records[old.position].is_modified():
             record.apply_edits()
             if record.encode() != records[old.position].encode():
+                record.release()
                 result[old.position] = record
                 changed += 1
         if progress is not None and done % 100 == 0:

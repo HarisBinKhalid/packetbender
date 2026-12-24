@@ -8,6 +8,7 @@ multiple ``Via`` lines) are preserved on round-trip.
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 
 _LINE_SEP = b"\r\n"
@@ -21,13 +22,13 @@ _KNOWN_METHODS = (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class SipHeader:
     name: str
     value: str
 
 
-@dataclass
+@dataclass(slots=True)
 class SipMessage:
     start_line: str
     headers: list[SipHeader] = field(default_factory=list)
@@ -59,7 +60,7 @@ class SipMessage:
                 continue
             name, _, value = line.partition(b":")
             headers.append(SipHeader(
-                name=name.decode("utf-8", errors="replace").strip(),
+                name=sys.intern(name.decode("utf-8", errors="replace").strip()),
                 value=value.decode("utf-8", errors="replace").strip(),
             ))
 

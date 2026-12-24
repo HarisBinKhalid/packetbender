@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI runs the tests and builds the executable on Windows as well as Linux.
 
 ### Changed
+- **Large captures open many times faster and use far less memory.** 300,000 packets now take seconds instead of minutes, and captures with millions of packets open instead of crashing. Sorting, filtering, selecting everything and applying an edit to all packets are faster too.
+- Protocols such as ICMPv6, ESP, SCTP and OSPF are named in the packet list instead of being shown as "Ether".
 - Values you can edit look like input boxes and open with a single click. Edits are checked as you type; Esc cancels. Values you can't edit are plain and marked with a lock, including `Content-Length`, which is always updated for you.
 - Redesigned interface. Edited packets, and values not applied yet, are highlighted.
 - Packets are numbered from 1 and timed from the start of the capture, as in Wireshark. Hover over a time for the full date.
@@ -41,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving now writes packets you didn't edit back byte-for-byte. Previously every packet had its lengths and checksums recalculated on save, edited or not.
 
 ### Fixed
+- The size shown for UDP and TCP payloads included the padding of short Ethernet frames.
 - pcapng files were saved as classic pcap, even when named `.pcapng`, losing interface details, comments and name tables. They are now saved as pcapng with all of that kept. Saving one as `.pcap` says what is lost.
 - Changing the length of a TCP packet left the rest of the connection with wrong sequence and acknowledgement numbers.
 - Editing a SIP message that shared a TCP packet with another message, or continued in the next packet, wrote a wrong `Content-Length`.

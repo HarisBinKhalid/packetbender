@@ -114,7 +114,7 @@ class CallView(QWidget):
 
     def _time(self, moment: float) -> float:
         records = self._after.records or self._before.records
-        return moment - float(records[0].packet.time) if records else 0.0
+        return moment - records[0].time if records else 0.0
 
     def show_call_of(self, index: int) -> None:
         """Choose the call holding the packet with this load index."""

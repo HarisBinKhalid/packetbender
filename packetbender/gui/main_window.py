@@ -10,7 +10,6 @@ the packets that changed.
 from __future__ import annotations
 
 import copy
-import functools
 import os
 import time
 from contextlib import contextmanager
@@ -38,8 +37,8 @@ from PyQt6.QtWidgets import (
 from packetbender.core import rtp_tools
 from packetbender.core.calls import analyse
 from packetbender.core.edits import apply_changes, diff_records, would_change
-from packetbender.core.packet_filter import CaptureIndex, PacketView, quote
-from packetbender.core.pcap_model import PcapModel
+from packetbender.core.packet_filter import CaptureIndex, quote, sip_header_names
+from packetbender.core.pcap_model import PcapModel, uncollected
 from packetbender.core.tcp_stream import message_positions, settle
 from packetbender.gui import theme
 from packetbender.gui.apply_bar import (
@@ -52,7 +51,7 @@ from packetbender.gui.apply_bar import (
 from packetbender.gui.call_view import CallView
 from packetbender.gui.filter_bar import FilterBar
 from packetbender.gui.packet_editor import PacketEditor
-from packetbender.gui.packet_table import PacketTable
+from packetbender.gui.packet_table import COLUMN_DEFS, PacketTable
 from packetbender.gui.stream_view import StreamView
 from packetbender.gui.widgets import Choice, label, picture, set_state
 
@@ -68,8 +67,36 @@ PREVIEW_DELAY_MS = 150
 PACKETS, CALLS, STREAMS = "packets", "calls", "streams"
 
 
+# How long checking a filter may take while it's still being typed.
+QUICK_CHECK_S = 0.15
+
+
 class _Cancelled(Exception):
     pass
+
+
+class _View:
+    """A packet as filters see it (see ``PacketView``), working out only what
+    a filter asks for."""
+    __slots__ = ("record", "position", "_source")
+
+    def __init__(self, record, position: int, source) -> None:
+        self.record, self.position, self._source = record, position, source
+
+    @property
+    def summary(self) -> "_View":
+        return self
+
+    def __getitem__(self, key: str):
+        if key == "modified":
+            return self.record.differs
+        return self.record.length if key == "length" else self.record.summary()[key]
+
+    def text(self) -> str:
+        """Everything in the row and the payload, in lower case."""
+        source, position = self._source, self.position
+        row = " ".join(source.text(position, column[0]) for column in COLUMN_DEFS)
+        return f"{row} {self.record.searchable_text()}".lower()
 
 
 class MainWindow(QMainWindow):
@@ -94,8 +121,8 @@ class MainWindow(QMainWindow):
         self._chip = ""  # protocol being shown, "edited", or "" for all
         self._shown_chips: list | None = None
         self._indexed_records: list | None = None
-        self._views: list[PacketView] = []
-        self._analysis = self._captured_analysis = analyse([])
+        self._header_names: set[str] = set()
+        self._latest_analysis = self._captured_analysis = analyse([])
         self._shown_analysis: dict = {}  # what the calls and streams views last showed
 
         self._build_ui()
@@ -396,7 +423,8 @@ class MainWindow(QMainWindow):
         self._set_clean()
         self.editor.clear()
         self.packet_table.set_records(self.model.records, reset=True)
-        self._captured_analysis = analyse(self.model.captured)
+        self._latest_analysis = self._captured_analysis = self._analyse(self.model.captured)
+        self._header_names = set().union(*map(sip_header_names, self.model.records))
         self.view_choice.set_value(PACKETS)
         self._run_filter()
         self.pages.setCurrentWidget(self.capture_page)
@@ -672,7 +700,7 @@ class MainWindow(QMainWindow):
             for q in message_positions(self.model.records, p)
         }
         chosen = [
-            p for p in sorted(targets) if self.packet_table.source.summary(p)["modified"]
+            p for p in sorted(targets) if self.model.records[p].differs
         ]
         if not chosen:
             return
@@ -832,6 +860,27 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Calls and streams
     # ------------------------------------------------------------------
+    @staticmethod
+    def _analyse(records: list):
+        with uncollected():
+            return analyse(records)
+
+    @property
+    def _analysis(self):
+        """The calls and streams as they are now. Worked out when needed, as
+        it takes a moment for a large capture."""
+        if self._latest_analysis.records is not self.model.records:
+            self._latest_analysis = self._analyse(self.model.records)
+            self._show_view_counts()
+        return self._latest_analysis
+
+    def _show_view_counts(self) -> None:
+        for name, title, found in (
+            (CALLS, "Calls", self._latest_analysis.calls),
+            (STREAMS, "RTP streams", self._latest_analysis.streams),
+        ):
+            self.view_choice.buttons[name].setText(f"{title}  {len(found):,}")
+
     def _show_view(self) -> None:
         names = (PACKETS, CALLS, STREAMS)
         self.view_stack.setCurrentIndex(names.index(self.view_choice.value()))
@@ -845,8 +894,7 @@ class MainWindow(QMainWindow):
         ):
             return
         self._shown_analysis[view] = self._analysis
-        source = self.packet_table.source
-        modified = {p for p in range(len(self.model.records)) if source.summary(p)["modified"]}
+        modified = {p for p, r in enumerate(self.model.records) if r.differs}
         view.show_analysis(self._captured_analysis, self._analysis, modified)
         if view is self.call_view:
             view.set_current(self.current_index)
@@ -938,12 +986,21 @@ class MainWindow(QMainWindow):
         table = self.packet_table
         visible = None
         if self._filter or self._chip:
-            visible = {
-                p for p, record in enumerate(self.model.records)
-                if self._chip_matches(p) and (
-                    self._filter is None or self._filter.matches(self._view(p, record))
-                )
-            }
+            chip_only, passes = self._filter is None, self._filter and self._filter.matches
+            visible, source = set(), table.source
+            try:
+                with self._progress("Filtering", "Checked {:,} packets…") as progress:
+                    for p, record in enumerate(self.model.records):
+                        if self._chip_matches(record) and (
+                            chip_only or passes(_View(record, p, source))
+                        ):
+                            visible.add(p)
+                        if p % 5000 == 4999:
+                            progress(p + 1)
+            except _Cancelled:
+                self._filter, self._chip, visible = None, "", None
+                self.filter_bar.set_text("")
+                self.status.showMessage("Filtering was cancelled")
         table.set_visible_positions(visible)
         # The edited packet stays open even if the filter hides it.
         if self.current_index is not None:
@@ -953,28 +1010,30 @@ class MainWindow(QMainWindow):
         if self.dirty:
             self._refresh_pending()
 
-    def _view(self, position: int, record) -> PacketView:
-        return PacketView(
-            record, position, self.packet_table.source.summary(position),
-            functools.cache(lambda: f"{self._row_text(position)} {record.searchable_text()}"),
-        )
+    def _has_matches(self, found, thorough: bool = True) -> bool | None:
+        """Whether a filter would show anything, with the current chip.
+        None if that takes too long to find out while typing."""
+        source, started = self.packet_table.source, time.monotonic()
+        try:
+            with self._progress("Filtering", "Checked {:,} packets…") as progress:
+                for p, record in enumerate(self.model.records):
+                    if self._chip_matches(record) and found.matches(_View(record, p, source)):
+                        return True
+                    if p % 1000 == 999:
+                        if thorough:
+                            progress(p + 1)
+                        elif time.monotonic() - started > QUICK_CHECK_S:
+                            return None
+        except _Cancelled:
+            return None
+        return False
 
-    def _has_matches(self, found) -> bool:
-        """Whether a filter would show anything, with the current chip."""
-        return any(self._chip_matches(v.position) and found.matches(v) for v in self._views)
-
-    def _row_text(self, position: int) -> str:
-        source = self.packet_table.source
-        summary = source.summary(position)
-        return " ".join(source.text(position, key) for key in summary if key != "modified").lower()
-
-    def _chip_matches(self, position: int) -> bool:
+    def _chip_matches(self, record) -> bool:
         if not self._chip:
             return True
-        summary = self.packet_table.source.summary(position)
         if self._chip == "edited":
-            return summary["modified"]
-        return summary["proto"].split("/")[0] == self._chip
+            return record.differs
+        return record.proto.split("/")[0] == self._chip
 
     def _refresh_chips(self) -> None:
         counts: dict[str, int] = {}
@@ -1038,7 +1097,7 @@ class MainWindow(QMainWindow):
         many = f" {len(targets):,} packets" if len(targets) > 1 else ""
         add(f"Duplicate{many}", lambda: self._duplicate_selected(position), "copy")
         add(f"Revert{many} to captured", lambda: self._revert_selected(position), "revert",
-            any(source.summary(p)["modified"] for t in targets
+            any(self.model.records[p].differs for t in targets
                 for p in message_positions(self.model.records, t)))
         add(f"Delete{many}", lambda: self._delete_selected(position), "trash")
         menu.exec(where)
@@ -1048,7 +1107,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _refresh_scopes(self) -> None:
         visible = self.packet_table.proxy.visible
-        kind, positions = self._analysis.around(self.current_index)
+        kind, positions = "", ()
+        if self.current_index is not None:
+            kind, positions = self._analysis.around(self.current_index)
         self.apply_bar.set_scope_counts(
             len(self.packet_table.selected_positions()),
             None if visible is None else len(visible), len(self.model.records),
@@ -1058,15 +1119,14 @@ class MainWindow(QMainWindow):
     def _refresh_state(self) -> None:
         records, table = self.model.records, self.packet_table
         if records is not self._indexed_records:
+            if self._indexed_records is not None and len(records) == len(self._indexed_records):
+                for old, new in zip(self._indexed_records, records):
+                    if old is not new:
+                        self._header_names |= sip_header_names(new)
             self._indexed_records = records
-            self._views = [self._view(p, record) for p, record in enumerate(records)]
-            self.filter_bar.set_index(CaptureIndex(self._views))
-            self._analysis = analyse(records)
-            for name, title, found in (
-                (CALLS, "Calls", self._analysis.calls),
-                (STREAMS, "RTP streams", self._analysis.streams),
-            ):
-                self.view_choice.buttons[name].setText(f"{title}  {len(found):,}")
+            views = (_View(r, p, table.source) for p, r in enumerate(records))
+            self.filter_bar.set_index(CaptureIndex(views, self._header_names))
+            self._show_view_counts()
             self._refresh_views()
         self._refresh_chips()
         self._refresh_scopes()

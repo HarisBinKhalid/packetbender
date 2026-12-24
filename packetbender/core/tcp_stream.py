@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import copy
 import re
+import struct
 from bisect import bisect_right
 from dataclasses import dataclass, field
 
 from scapy.layers.inet import IP, TCP
 from scapy.packet import Padding, Raw
 
+from .decode import TCP_NUMBER
 from .sip_message import CONTENT_LENGTH_NAMES, SipMessage, looks_like_sip
 
 _HEAD_END = re.compile(rb"\r?\n\r?\n")
@@ -33,7 +35,7 @@ _CONTENT_LENGTH = re.compile(
 _MAX_MESSAGE = 1 << 20
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TcpOrigin:
     """Where a packet sat in its connection when it was captured."""
     connection: tuple
@@ -79,8 +81,11 @@ class _Pending:
     parts: list = field(default_factory=list)  # (record, bytes of it)
 
 
-def payload_length(packet) -> int:
-    tcp = packet[TCP]
+def payload_length(record) -> int:
+    head = record.head
+    if head.transport >= 0:
+        return head.end - head.start
+    tcp = record.packet[TCP]
     if type(tcp.payload) is Raw and not tcp.payload.payload:
         return len(tcp.payload.load)
     padding = tcp.payload.getlayer(Padding)
@@ -91,7 +96,18 @@ def _sack_edges(tcp) -> tuple:
     return tuple(n for name, value in tcp.options if name == "SAck" for n in value)
 
 
+def _numbers(record) -> tuple[int, int]:
+    """The current sequence and acknowledgement numbers."""
+    head = record.head
+    if head.transport >= 0:
+        return struct.unpack_from("!II", record.encode(), head.transport + 4)
+    tcp = record.packet[TCP]
+    return tcp.seq, tcp.ack
+
+
 def _payload(record) -> bytes:
+    if record.head.transport >= 0:
+        return record.payload
     payload = record.packet[TCP].payload
     return bytes(payload.load) if type(payload) is Raw else b""
 
@@ -104,25 +120,38 @@ def link(records: list) -> None:
     opened: dict[tuple, tuple[int, int | None]] = {}  # endpoints -> (nth use, SYN number)
     directions: dict[tuple, list] = {}
     for record in records:
-        packet = record.packet
-        if TCP not in packet:
+        head = record.head
+        if head.number != TCP_NUMBER:
             continue
-        tcp = packet[TCP]
-        ip = tcp.underlayer
-        source = (getattr(ip, "src", ""), tcp.sport)
-        ends = tuple(sorted((source, (getattr(ip, "dst", ""), tcp.dport))))
+        source, target = (head.src, head.sport), (head.dst, head.dport)
+        if head.transport >= 0:
+            data = record.encode()
+            seq, ack, offset, flags = struct.unpack_from("!IIBB", data, head.transport + 4)
+            syn, acks = flags & 2, flags & 16
+            have = length = head.end - head.start
+            missing = (record.wirelen or 0) - len(data)
+            if missing > 0:  # cut short by the capture
+                length += missing
+            # Options are rarely needed, and slow to take apart.
+            sack = _sack_edges(record._peek()[TCP]) if offset > 0x50 and (
+                b"\x05" in data[head.transport + 20:head.start]
+            ) else ()
+        else:
+            tcp = record._peek()[TCP]
+            ip = tcp.underlayer
+            source, target = (getattr(ip, "src", ""), tcp.sport), (getattr(ip, "dst", ""), tcp.dport)
+            seq, ack, syn, acks = tcp.seq, tcp.ack, tcp.flags.S, tcp.flags.A
+            have = length = payload_length(record)
+            if isinstance(ip, IP) and ip.len and ip.ihl and tcp.dataofs:
+                length = max(ip.len - 4 * (ip.ihl + tcp.dataofs), have)
+            sack = _sack_edges(tcp)
+        ends = tuple(sorted((source, target)))
         nth, first = opened.setdefault(ends, (0, None))
-        if tcp.flags.S and not tcp.flags.A and first != tcp.seq:
+        if syn and not acks and first != seq:
             # The same ports used again for a new connection.
             nth += first is not None or bool(directions.get(((ends, nth), source)))
-            opened[ends] = (nth, tcp.seq)
-        have = length = payload_length(packet)
-        if isinstance(ip, IP) and ip.len and ip.ihl and tcp.dataofs:
-            length = max(ip.len - 4 * (ip.ihl + tcp.dataofs), have)
-        record.tcp = TcpOrigin(
-            (ends, nth), source, tcp.seq, tcp.ack if tcp.flags.A else None, length, have,
-            _sack_edges(tcp),
-        )
+            opened[ends] = (nth, seq)
+        record.tcp = TcpOrigin((ends, nth), source, seq, ack if acks else None, length, have, sack)
         directions.setdefault((record.tcp.connection, source), []).append(record)
     for group in directions.values():
         views, _splits = _assemble(group)
@@ -248,12 +277,11 @@ def _assemble(records: list) -> tuple[dict[int, _View], list[_Pending]]:
 
 
 def _show(record, view: _View) -> None:
-    record.sip = view.sip
+    record.show_sip(view.sip)
     record.sip_before, record.sip_after = view.before, view.after
     record.sip_rest, record.continues = view.rest, view.continues
-    if view.sip is not None or view.continues is not None:
-        record.sdp = record.xml = None
-    record.mark_synced()
+    if view.continues is not None:
+        record.show_sip(view.sip)
 
 
 def _shows(record, view: _View) -> bool:
@@ -293,7 +321,7 @@ class _Shift:
             if key in seen:
                 continue  # sent again: the same bytes
             seen.add(key)
-            grown = payload_length(record.packet) - origin.have
+            grown = payload_length(record) - origin.have
             if grown:
                 moved.append((_distance(origin.end, self.base), grown))
         moved.sort()
@@ -365,7 +393,7 @@ def settle(before: list, after: list, progress=None) -> tuple[list, int]:
                 after[position] = record = copy.copy(record)
             _show(record, view)
     for position in extra:
-        after[position].encode()  # raises here if a packet got too large
+        after[position].release()  # raises here if a packet got too large
     return after, len(extra)
 
 
@@ -406,26 +434,32 @@ def _spread(before: list, after: list, group: list, edit) -> None:
 
 
 def _renumber(record, position: int, edit, sent: tuple, acknowledged: tuple) -> None:
-    origin, tcp = record.tcp, record.packet[TCP]
-    changes = {}
+    origin = record.tcp
+    seq, ack = _numbers(record)
 
     def moved(current: int, captured: int, shifts: tuple) -> int:
         was, now = shifts[0](captured), shifts[1](captured)
         # A number the user typed stays as it is.
         return now if current in (was, captured) else current
 
-    changes["seq"] = moved(tcp.seq, origin.seq, sent)
-    if origin.ack is not None:
-        changes["ack"] = moved(tcp.ack, origin.ack, acknowledged)
-        if origin.sack:
-            edges = iter(zip(_sack_edges(tcp), origin.sack))
+    changes = {}
+    if moved(seq, origin.seq, sent) != seq:
+        changes["seq"] = moved(seq, origin.seq, sent)
+    if origin.ack is not None and moved(ack, origin.ack, acknowledged) != ack:
+        changes["ack"] = moved(ack, origin.ack, acknowledged)
+    if origin.sack:
+        tcp = record.packet[TCP]
+        current = _sack_edges(tcp)
+        edges = [moved(*edge, acknowledged) for edge in zip(current, origin.sack)]
+        if len(current) == len(origin.sack) and tuple(edges) != current:
+            edges = iter(edges)
             changes["options"] = [
-                (name, tuple(moved(*edge, acknowledged) for edge, _v in zip(edges, value)))
-                if name == "SAck" else (name, value) for name, value in tcp.options
-            ] if len(_sack_edges(tcp)) == len(origin.sack) else tcp.options
-    changes = {k: v for k, v in changes.items() if getattr(tcp, k) != v}
+                (name, tuple(next(edges) for _v in value)) if name == "SAck" else (name, value)
+                for name, value in tcp.options
+            ]
     if changes:
         record = edit(position)
-        for name, value in changes.items():
-            setattr(record.packet[TCP], name, value)
-        record.apply_edits()
+        if "options" in changes or not record.set_header(**changes):
+            for name, value in changes.items():
+                setattr(record.packet[TCP], name, value)
+            record.apply_edits()

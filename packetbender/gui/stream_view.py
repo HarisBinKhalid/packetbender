@@ -336,7 +336,7 @@ class StreamView(QWidget):
         if self.only_changed.isChecked():
             rows = [r for r in rows if r[0] is None or r[1] is None or r[2]]
         records = self._after.records or self._before.records
-        self.packet_model.show_rows(rows, float(records[0].packet.time) if records else 0.0)
+        self.packet_model.show_rows(rows, records[0].time if records else 0.0)
 
     # Actions -----------------------------------------------------------
     def _open_packet(self, index) -> None:

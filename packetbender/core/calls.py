@@ -10,11 +10,14 @@ same one even after its addresses, SSRC and numbering all changed.
 from __future__ import annotations
 
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import NamedTuple
 
 from .edits import FieldChange, diff_records
+from .rtp_message import RTP_HEADER_LEN
 
 # Payload types with a fixed meaning (RFC 3551).
 STATIC_CODECS = {
@@ -25,8 +28,7 @@ STATIC_CODECS = {
 _MAX_DROPOUT = 3000
 
 
-@dataclass(frozen=True)
-class RtpPacket:
+class RtpPacket(NamedTuple):
     position: int
     index: int
     time: float
@@ -197,12 +199,6 @@ def _party(header: str | None) -> str:
     return found.group(1) if found else header.split(";")[0].strip("<> ")
 
 
-def _endpoints(packet) -> tuple:
-    udp = packet["UDP"]
-    ip = udp.underlayer
-    return getattr(ip, "src", ""), udp.sport, getattr(ip, "dst", ""), udp.dport
-
-
 def _read_sdp(body: bytes, media: dict) -> None:
     session = address = ""
     current: list[tuple] = []  # (port, codecs) waiting for a possible c= line
@@ -230,75 +226,119 @@ def _read_sdp(body: bytes, media: dict) -> None:
     close()
 
 
-def _follow(call: Call, sip, time: float) -> None:
+class _Message(NamedTuple):
+    """What matters about a SIP message for following its call."""
+    call_id: str
+    method: str  # of the request, also for its responses
+    status: str  # "200 OK", or "" for a request
+    code: int
+    caller: str
+    callee: str
+    media: dict  # as in Call.media
+
+
+def _read_message(sip) -> _Message:
+    status, code = "", 0
+    if sip.is_response():
+        method = sip.cseq_method() or ""
+        status = sip.start_line.partition(" ")[2].strip()
+        number = status.split(" ", 1)[0]
+        code = int(number) if number.isdigit() else 0
+    else:
+        method = sip.start_line.split(" ", 1)[0]
+    media: dict = {}
+    if sip.body and (sip.content_type() in ("application/sdp", "") or b"\nm=" in sip.body):
+        _read_sdp(sip.body, media)
+    return _Message(
+        sys.intern(sip.call_id()), sys.intern(method), sys.intern(status), code,
+        sys.intern(_party(sip.get("From") or sip.get("f"))),
+        sys.intern(_party(sip.get("To") or sip.get("t"))), media,
+    )
+
+
+def _follow(call: Call, message: _Message, time: float) -> None:
     """Update a call with its next message."""
     call.end = max(call.end, time)
-    method = sip.cseq_method() if sip.is_response() else sip.start_line.split(" ", 1)[0]
-    if not sip.is_response():
-        if method == "BYE":
+    if not message.status:
+        if message.method == "BYE":
             call.status = "Ended"
-        elif method == "CANCEL" and call.answered is None:
+        elif message.method == "CANCEL" and call.answered is None:
             call.status = "Cancelled"
-    elif method == call.method:
-        words = sip.start_line.split(" ", 2)
-        code = int(words[1]) if len(words) > 1 and words[1].isdigit() else 0
-        reason = " ".join(words[1:]).strip()
+    elif message.method == call.method:
         if call.method != "INVITE":
-            call.status = reason
+            call.status = message.status
         elif call.status in ("Ended", "Cancelled"):
             pass
-        elif 200 <= code < 300:
+        elif 200 <= message.code < 300:
             call.status = "Answered"
             call.answered = time if call.answered is None else call.answered
-        elif code >= 300 and call.answered is None:
-            call.status = reason
-        elif 180 <= code < 200 and call.answered is None:
+        elif message.code >= 300 and call.answered is None:
+            call.status = message.status
+        elif 180 <= message.code < 200 and call.answered is None:
             call.status = "Ringing"
-    if sip.body and (sip.content_type() in ("application/sdp", "") or b"\nm=" in sip.body):
-        _read_sdp(sip.body, call.media)
+    for end, codecs in message.media.items():
+        call.media.setdefault(end, {}).update(codecs)
+
+
+def _rtp_facts(record, position: int) -> tuple:
+    """(stream key, packet), or nothing if it isn't really RTP."""
+    rtp, head = record.rtp_header(), record.head
+    if rtp.marker and 72 <= rtp.payload_type <= 76:
+        return ()  # what RTCP looks like when read as RTP (RFC 5761)
+    return (
+        (head.src, head.sport, head.dst, head.dport, rtp.ssrc),
+        RtpPacket(position, record.index, record.time, rtp.sequence, rtp.timestamp,
+                  rtp.payload_type, rtp.ssrc, rtp.marker, len(record.payload) - RTP_HEADER_LEN),
+    )
 
 
 def analyse(records: list) -> Analysis:
     calls: dict[str, Call] = {}
     streams: dict[tuple, RtpStream] = {}
     for position, record in enumerate(records):
-        time = float(record.packet.time)
-        if record.continues is not None and record.continues.call_id in calls:
-            call = calls[record.continues.call_id]
-            if record.is_sip_part:
-                call.parts.append(position)
-        if record.sip is not None:
-            sip = record.sip
-            call = calls.get(sip.call_id())
-            if call is None:
-                method = (sip.cseq_method() or "") if sip.is_response() else (
-                    sip.start_line.split(" ", 1)[0])
-                call = calls[sip.call_id()] = Call(
-                    sip.call_id(), method=method, start=time, end=time,
-                    caller=_party(sip.get("From") or sip.get("f")),
-                    callee=_party(sip.get("To") or sip.get("t")),
-                    status="No answer" if method == "INVITE" else "No response",
-                )
-            call.positions.append(position)
-            _follow(call, sip, time)
-        elif record.rtp is not None:
-            rtp = record.rtp
-            if rtp.marker and 72 <= rtp.payload_type <= 76:
-                continue  # what RTCP looks like when read as RTP (RFC 5761)
-            key = (*_endpoints(record.packet), rtp.ssrc)
+        kind = record.kind
+        if kind == "rtp":
+            facts = record.facts
+            if facts is None:
+                facts = record.facts = _rtp_facts(record, position)
+            if not facts:
+                continue
+            key, packet = facts
             stream = streams.get(key)
             if stream is None:
                 stream = streams[key] = RtpStream(*key)
-            stream.packets.append(RtpPacket(
-                position, record.index, time, rtp.sequence, rtp.timestamp, rtp.payload_type,
-                rtp.ssrc, rtp.marker, len(record.rtp_media),
-            ))
+            stream.packets.append(
+                packet if packet.position == position else packet._replace(position=position)
+            )
+            continue
+        if record.continues is not None and record.continues.call_id in calls and (
+            record.is_sip_part
+        ):
+            calls[record.continues.call_id].parts.append(position)
+        if kind == "sip":
+            message = record.facts
+            if message is None:
+                message = record.facts = _read_message(record.peek_sip())
+            time = record.time
+            call = calls.get(message.call_id)
+            if call is None:
+                call = calls[message.call_id] = Call(
+                    message.call_id, method=message.method, start=time, end=time,
+                    caller=message.caller, callee=message.callee,
+                    status="No answer" if message.method == "INVITE" else "No response",
+                )
+            call.positions.append(position)
+            _follow(call, message, time)
 
     # A lone packet is more likely something else that resembles RTP.
     found = [s for s in streams.values() if len(s.packets) > 1]
+    by_end: dict[tuple, list[Call]] = {}
+    for call in calls.values():
+        for end in call.media:
+            by_end.setdefault(end, []).append(call)
     for stream in found:
         ends = ((stream.dst, stream.dport), (stream.src, stream.sport))
-        candidates = [c for c in calls.values() if any(end in c.media for end in ends)]
+        candidates = [call for end in ends for call in by_end.get(end, ())]
         if not candidates:
             continue
         # Ports get reused, so prefer the call that began last before it.

@@ -94,7 +94,7 @@ def test_editing_a_pcapng_packet_keeps_everything_else(capture, tmp_path):
     assert record.packet[Raw].load == b"longer than before"
     assert record.packet.wirelen == len(record.captured) + 100  # still marked as cut short
     assert record.packet.time == model.records[1].packet.time
-    assert len(again._container.others) == len(model._container.others)
+    assert len(again._source.others) == len(model._source.others)
 
 
 def test_deleted_and_duplicated_pcapng_packets(capture, tmp_path):
